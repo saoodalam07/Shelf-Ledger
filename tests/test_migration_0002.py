@@ -138,7 +138,12 @@ def test_downgrade_to_0001_and_back(alembic_cfg, owner_url):
                 "WHERE table_schema = 'public' AND table_type = 'BASE TABLE'"
             ).fetchall()
         } - {"alembic_version"}
-        assert tables == EXPECTED_TABLES - {"user_session", "event_nonce"}
+        assert tables == EXPECTED_TABLES - {
+            "user_session",
+            "event_nonce",
+            "stock_movement",
+            "stock_audit",
+        }
         assert not {"failed_attempts", "locked_until"} & _cols(conn, "user_account")
         assert "public_key" not in _cols(conn, "device_registry")
     command.upgrade(alembic_cfg, "head")

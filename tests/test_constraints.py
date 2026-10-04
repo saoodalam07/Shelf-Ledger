@@ -3,7 +3,7 @@
 import pytest
 from psycopg import errors
 
-LEDGER_STATES = ["Pending", "Cleared", "Returned", "OpenCase"]
+LEDGER_STATES = ["Pending", "Cleared", "Returned", "Misplaced", "OpenCase"]
 
 
 def _sku(conn, barcode="8964000000001"):
@@ -55,8 +55,17 @@ def test_ledger_entry_rejects_invalid_state(owner_conn):
 @pytest.mark.parametrize("state", LEDGER_STATES)
 def test_ledger_entry_accepts_valid_states(owner_conn, state):
     event_id = _event(owner_conn)
+    # a finished entry has a finish time and a misplaced one says where it was found
+    finished = "now()" if state in ("Cleared", "Returned") else "NULL"
+    lane_id = (
+        owner_conn.execute("SELECT lane_id FROM lane LIMIT 1").fetchone()[0]
+        if state == "Misplaced"
+        else None
+    )
     owner_conn.execute(
-        "INSERT INTO ledger_entry (event_id, state) VALUES (%s, %s)", (event_id, state)
+        f"INSERT INTO ledger_entry (event_id, state, resolved_at, misplaced_lane_id) "
+        f"VALUES (%s, %s, {finished}, %s)",
+        (event_id, state, lane_id),
     )
 
 

@@ -14,7 +14,12 @@ P = Permission
 
 EXPECTED = {
     Role.CASHIER: {P.CART_VIEW, P.CART_EDIT, P.BILL_GENERATE, P.EXIT_ALERT_VIEW},
-    Role.FLOOR_STAFF: {P.SHELF_ALERT_VIEW, P.SHELF_ALERT_RESOLVE, P.EXIT_ALERT_VIEW},
+    Role.FLOOR_STAFF: {
+        P.SHELF_ALERT_VIEW,
+        P.SHELF_ALERT_RESOLVE,
+        P.EXIT_ALERT_VIEW,
+        P.STOCK_RESTOCK,
+    },
     Role.MANAGER: {
         P.CART_VIEW,
         P.SHELF_ALERT_VIEW,
@@ -25,6 +30,9 @@ EXPECTED = {
         P.CASE_DECIDE,
         P.EVIDENCE_VIEW,
         P.SKU_MANAGE,
+        P.STOCK_RECEIVE,
+        P.STOCK_RESTOCK,
+        P.STOCK_WRITE_OFF,
         P.AUDIT_VIEW,
         P.MODEL_VIEW_METRICS,
     },
@@ -112,3 +120,14 @@ def test_permission_names_are_unique_and_dotted():
     values = [p.value for p in Permission]
     assert len(values) == len(set(values))
     assert all("." in v and v == v.lower() for v in values)
+
+
+def test_only_manager_receives_stock_or_writes_it_off():
+    for role in Role:
+        assert is_allowed(role, Permission.STOCK_RECEIVE) == (role is Role.MANAGER)
+        assert is_allowed(role, Permission.STOCK_WRITE_OFF) == (role is Role.MANAGER)
+
+
+def test_floor_staff_and_manager_restock_racks():
+    restockers = {r for r in Role if is_allowed(r, Permission.STOCK_RESTOCK)}
+    assert restockers == {Role.FLOOR_STAFF, Role.MANAGER}

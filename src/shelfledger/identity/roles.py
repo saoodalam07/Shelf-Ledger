@@ -8,6 +8,7 @@ Separation of duties:
   decide theft-review cases.
 - ml_engineer sees model metrics only. No customer-related data.
 - cashier and floor_staff cannot see or decide cases.
+- floor_staff puts stock on racks; only the manager receives stock or writes it off.
 """
 
 from enum import StrEnum
@@ -37,6 +38,9 @@ class Permission(StrEnum):
     CASE_DECIDE = "case.decide"
     EVIDENCE_VIEW = "evidence.view"
     SKU_MANAGE = "sku.manage"
+    STOCK_RECEIVE = "stock.receive"
+    STOCK_RESTOCK = "stock.restock"
+    STOCK_WRITE_OFF = "stock.write_off"
     USER_MANAGE = "user.manage"
     DEVICE_MANAGE = "device.manage"
     AUDIT_VIEW = "audit.view"
@@ -50,7 +54,7 @@ ROLE_PERMISSIONS = MappingProxyType(
     {
         Role.CASHIER: frozenset({_P.CART_VIEW, _P.CART_EDIT, _P.BILL_GENERATE, _P.EXIT_ALERT_VIEW}),
         Role.FLOOR_STAFF: frozenset(
-            {_P.SHELF_ALERT_VIEW, _P.SHELF_ALERT_RESOLVE, _P.EXIT_ALERT_VIEW}
+            {_P.SHELF_ALERT_VIEW, _P.SHELF_ALERT_RESOLVE, _P.EXIT_ALERT_VIEW, _P.STOCK_RESTOCK}
         ),
         Role.MANAGER: frozenset(
             {
@@ -63,6 +67,9 @@ ROLE_PERMISSIONS = MappingProxyType(
                 _P.CASE_DECIDE,
                 _P.EVIDENCE_VIEW,
                 _P.SKU_MANAGE,
+                _P.STOCK_RECEIVE,
+                _P.STOCK_RESTOCK,
+                _P.STOCK_WRITE_OFF,
                 _P.AUDIT_VIEW,
                 _P.MODEL_VIEW_METRICS,
             }

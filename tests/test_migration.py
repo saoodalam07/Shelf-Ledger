@@ -22,6 +22,8 @@ EXPECTED_TABLES = {
     "audit_log",
     "user_session",
     "event_nonce",
+    "stock_movement",
+    "stock_audit",
 }
 
 

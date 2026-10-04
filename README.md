@@ -5,16 +5,17 @@ stock ledger that links unbilled shelf removals to a checkout (M3). Requirements
 (`docs/`). Alerts always say "review needed"; nothing ever charges or accuses a customer
 automatically.
 
-**Status: Task 2 (identity service) done.** On top of the Task 1 foundation (schema, roles,
-append-only audit log, CI) there is now login, sessions, roles and permissions, user management,
-signed device events and a command to create the first admin. No cart, shelf or ledger logic and
-no AI yet.
+**Status: Task 3 (ledger core) done.** On top of the foundation (Task 1) and the identity service
+(Task 2) there is now the stock arithmetic (godown and rack), the life of every missing unit, the
+exit-line review case and the daily audit. No camera, tracker or cart logic and no AI yet; those
+come next and are tested first against a simulator.
 
 ## Layout
 
 ```
 docs/       SRS, threat model, runbooks
 src/shelfledger/identity/   identity service (Python package)
+src/shelfledger/ledger/     ledger service: stock, entries, cases, daily audit
 services/   reserved for the runnable service entry points (cart, shelf, ledger) in later tasks
 simulator/  fake events with ground truth
 edge/       camera models (later)
@@ -98,6 +99,41 @@ What is enforced:
 Not included yet (planned): two-factor login (MFA), admin password reset with forced change at
 next login, and a separate database role for the identity service so other services cannot read
 password hashes.
+
+## Ledger service
+
+Python package `shelfledger.ledger`. Two places hold stock, and the audit checks them against
+each other.
+
+```
+godown          = received - restocked + pulled back - written off
+shelf expected  = opening + restocked - pulled back - written off - sold
+gap             = shelf expected - shelf counted by the camera
+unexplained     = gap - units still open in the ledger        (should be 0)
+```
+
+Example: 1000 in the godown, 100 moved to the rack, 30 sold gives godown 900, rack 70, total 970.
+
+Every unit that leaves a rack becomes one ledger entry with a short list of the people who might
+have taken it (anonymous tracks, ranked):
+
+| State | Meaning | Becomes this when |
+| --- | --- | --- |
+| Pending | picked, not billed yet | the camera sees the count drop |
+| Cleared | billed | a bill is recorded for one of its candidates |
+| Returned | back on its own rack | a person puts it back, or staff move a misplaced one back |
+| Misplaced | left on the wrong rack, still in the store | it is found on another product's lane |
+| OpenCase | not billed when the person left | the most likely candidate crosses the exit line, or the daily audit finds it unresolved for 4 hours |
+
+Nothing is charged or flagged while a person is shopping. A review case is always worded
+"review needed, this is a check, not a finding". The database refuses impossible state changes
+(for example Cleared back to Pending), and stock movements and audit results can only be added,
+never edited or deleted. Movement time is the server's clock, so history cannot be back-dated.
+Stock is received and written off only by a manager; floor staff and managers restock racks.
+
+Assumptions of this version: counts start from the opening stock of each lane and POS sales are
+recorded from go-live; a bill clears units only when the paying customer's tracks are given
+(otherwise a stranger's bill could clear someone else's unit, and the audit reports a mismatch).
 
 ## Rules
 

@@ -18,6 +18,7 @@ from alembic.config import Config
 
 from shelfledger.identity import IdentityService, connect_with
 from shelfledger.identity.passwords import hash_password
+from shelfledger.ledger import LedgerService
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -174,3 +175,59 @@ def db_value(owner_url):
         return None if row is None else row[0]
 
     return _value
+
+
+# --------------------------------------------------------------- ledger helpers
+
+
+@pytest.fixture
+def ledger(migrated, app_url, service, clock) -> LedgerService:
+    return LedgerService(connect_with(app_url), service, clock=clock)
+
+
+@pytest.fixture
+def make_sku(migrated, owner_url):
+    def _make(name="Lays Masala 30g", price=30):
+        barcode = f"89{uuid.uuid4().int % 10**11:011d}"
+        with psycopg.connect(owner_url) as conn:
+            sku_id = conn.execute(
+                "INSERT INTO sku (barcode, name, price) VALUES (%s, %s, %s) RETURNING sku_id",
+                (barcode, name, price),
+            ).fetchone()[0]
+        return SimpleNamespace(sku_id=sku_id, name=name)
+
+    return _make
+
+
+@pytest.fixture
+def make_lane(migrated, owner_url, store):
+    def _make(sku, opening=0, store_id=None):
+        with psycopg.connect(owner_url) as conn:
+            return conn.execute(
+                "INSERT INTO lane (store_id, rack_id, sku_id, opening_stock) "
+                "VALUES (%s, %s, %s, %s) RETURNING lane_id",
+                (store_id or store, f"R{uuid.uuid4().hex[:4]}", sku.sku_id, opening),
+            ).fetchone()[0]
+
+    return _make
+
+
+@pytest.fixture
+def make_track(ledger, clock, store):
+    def _make(store_id=None):
+        return ledger.open_track(store_id or store, clock.now)
+
+    return _make
+
+
+@pytest.fixture
+def entry_state(owner_url):
+    """Current state of one ledger entry."""
+
+    def _state(entry_id):
+        with psycopg.connect(owner_url) as conn:
+            return conn.execute(
+                "SELECT state FROM ledger_entry WHERE entry_id = %s", (entry_id,)
+            ).fetchone()[0]
+
+    return _state
