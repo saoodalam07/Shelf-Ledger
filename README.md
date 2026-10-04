@@ -5,14 +5,17 @@ stock ledger that links unbilled shelf removals to a checkout (M3). Requirements
 (`docs/`). Alerts always say "review needed"; nothing ever charges or accuses a customer
 automatically.
 
-**Status: Task 1 (foundation).** Repo scaffold, Postgres schema, least-privilege roles,
-append-only audit log, tests and CI. No business logic and no AI yet.
+**Status: Task 2 (identity service) done.** On top of the Task 1 foundation (schema, roles,
+append-only audit log, CI) there is now login, sessions, roles and permissions, user management,
+signed device events and a command to create the first admin. No cart, shelf or ledger logic and
+no AI yet.
 
 ## Layout
 
 ```
 docs/       SRS, threat model, runbooks
-services/   identity, cart (M1), shelf (M2), ledger (M3)
+src/shelfledger/identity/   identity service (Python package)
+services/   reserved for the runnable service entry points (cart, shelf, ledger) in later tasks
 simulator/  fake events with ground truth
 edge/       camera models (later)
 web/        dashboards
@@ -57,6 +60,44 @@ bytes instead of text and Alembic fails at connect time.
 `audit_log` is append-only twice over: `app_user` has no UPDATE, DELETE or TRUNCATE right, and a
 trigger rejects those operations for every role. Never give services the `migration_owner`
 credentials.
+
+## Identity service
+
+Python package `shelfledger.identity` (in `src/`). Services use it like this:
+
+```python
+from shelfledger.identity import IdentityService, Permission, connect_with
+
+identity = IdentityService(connect_with(APP_DATABASE_URL))
+result = identity.login("alice", password, ip=request_ip)  # returns a token and the Actor
+actor = identity.authenticate_session(result.token)  # on every later request
+identity.authorize(actor, Permission.CASE_DECIDE, object="case:42", store_id="s1")
+```
+
+Create the first admin of a store once, from the command line (the password is typed at a hidden
+prompt):
+
+```bash
+set -a; source .env; set +a
+shelfledger-bootstrap-admin --username owner1 --store s1
+```
+
+What is enforced:
+
+| Area | Rule |
+| --- | --- |
+| Passwords | Argon2id, 12 to 128 characters, common and username-based passwords refused |
+| Lockout | 5 wrong passwords lock the account for 15 minutes; parallel guessing cannot beat it |
+| Login errors | Same message for wrong password, unknown user, locked and inactive accounts |
+| Sessions | Random 256-bit token, only its hash is stored; 8 hours maximum, 30 minutes idle |
+| Permissions | Deny by default; exact role table in `roles.py`; staff act only in their own store |
+| Separation of duties | Admin cannot see evidence or decide cases; ML engineer sees no customer data |
+| Audit | Logins, failures, refusals, user changes and device events all go to `audit_log` |
+| Device events | Ed25519 signature over device, time, one-time nonce and payload; replays refused |
+
+Not included yet (planned): two-factor login (MFA), admin password reset with forced change at
+next login, and a separate database role for the identity service so other services cannot read
+password hashes.
 
 ## Rules
 

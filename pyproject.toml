@@ -12,6 +12,8 @@ dependencies = [
   "sqlalchemy>=2.0,<3",
   "alembic>=1.13,<2",
   "psycopg[binary]>=3.2,<4",
+  "argon2-cffi>=23.1,<26",
+  "cryptography>=43",
 ]
 
 [project.optional-dependencies]
@@ -21,8 +23,11 @@ dev = [
   "pip-audit>=2.7",
 ]
 
-[tool.setuptools]
-packages = []
+[project.scripts]
+shelfledger-bootstrap-admin = "shelfledger.identity.bootstrap:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

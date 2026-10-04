@@ -20,6 +20,8 @@ EXPECTED_TABLES = {
     "case_record",
     "evidence",
     "audit_log",
+    "user_session",
+    "event_nonce",
 }
 
 
