@@ -242,7 +242,9 @@ def test_the_referee_notices_accusing_wording(app_url):
             (engine.store.store_id,),
         ).fetchone()[0]
         conn.execute(
-            "INSERT INTO case_record (entry_id, reason) VALUES (%s, 'a thief took it')", (entry,)
+            "INSERT INTO case_record (entry_id, reason, store_id, source) "
+            "VALUES (%s, 'a thief took it', %s, 'sweep')",
+            (entry, engine.store.store_id),
         )
     failures = score(engine, report).invariant_failures
     assert any("accusing" in f for f in failures)
@@ -318,3 +320,58 @@ def test_cli_needs_the_database_setting(monkeypatch):
 def test_cli_rejects_an_unknown_setting():
     with pytest.raises(SystemExit):
         cli.main(["sweep", "not_a_setting", "1"])
+
+
+# ---------------------------------------------------- the security desk and the case service
+
+
+@pytest.mark.parametrize("name", sorted(SCENARIOS))
+def test_with_a_desk_and_perfect_sensors_every_story_still_matches_the_truth(app_url, name):
+    result = run_day(app_url, 0, NoiseConfig.perfect(), visits=8, only=name, desk=True)
+    assert result.card.deviations() == [], name
+
+
+def test_a_busy_day_with_a_desk_ends_with_every_flagged_person_checked(app_url):
+    card = run_day(app_url, 20, NoiseConfig.perfect(), visits=70, desk=True).card
+    assert card.deviations() == []
+    assert card.exit_cases_untouched == 0
+    assert card.case_states.get("Open", 0) == 0
+    assert sum(card.desk_outcomes.values()) + card.desk_stuck == sum(card.case_states.values())
+
+
+def test_people_who_pay_when_stopped_close_their_own_case(app_url):
+    card = run_day(app_url, 4, NoiseConfig.perfect(), visits=12, only="walkout", desk=True).card
+    assert card.desk_outcomes.get("paid_after_check", 0) > 0
+    assert card.case_states.get("Closed") == card.desk_outcomes["paid_after_check"]
+
+
+def test_a_tie_is_left_for_a_person_not_dismissed(app_url):
+    card = run_day(
+        app_url, 8, NoiseConfig.perfect(), visits=6, only="simultaneous_pick", desk=True
+    ).card
+    assert card.desk_stuck == 6 and card.case_states.get("InReview") == 6
+    assert card.desk_outcomes.get("false_alarm", 0) == 0  # nobody was cleared by a guess
+
+
+def test_false_alarms_are_dismissed_and_the_rack_count_makes_the_audit_agree(app_url):
+    noisy = NoiseConfig(putback_detect=0.0)
+    card = run_day(app_url, 51, noisy, visits=40, desk=True).card
+    assert card.invariant_failures == []
+    assert card.desk_outcomes.get("false_alarm", 0) > 0
+    assert card.case_states.get("Dismissed", 0) == card.desk_outcomes["false_alarm"]
+
+
+def test_the_desk_run_keeps_every_safety_rule_with_bad_sensors(app_url):
+    worst = NoiseConfig.harsh()
+    for seed in (30, 31):
+        card = run_day(app_url, seed, worst, visits=50, desk=True).card
+        assert card.invariant_failures == []
+
+
+def test_cli_runs_with_a_desk(capsys, app_url, monkeypatch):
+    monkeypatch.setenv("APP_DATABASE_URL", app_url)
+    code = cli.main(
+        ["run", "--days", "1", "--visits", "10", "--noise", "perfect", "--desk", "--json"]
+    )
+    data = json.loads(capsys.readouterr().out)
+    assert code == 0 and "desk_paid_after_check" in data and data["safety_failures"] == 0

@@ -15,6 +15,7 @@ from collections import defaultdict
 from dataclasses import dataclass, field
 from uuid import UUID
 
+from shelfledger.cases import CaseService, CaseState, Outcome
 from shelfledger.identity import IdentityService, connect_with
 from shelfledger.ledger import Candidate, LedgerService
 from shelfledger.simulator.clock import SimClock
@@ -37,6 +38,7 @@ _ARRIVE, _ACT, _OBSERVE, _FOLLOW_UP, _STAFF, _CLOSE = range(6)
 NEAR_SECONDS = 3.0  # someone this close in time to a change is a candidate for it
 CONFIDENCE = 0.95
 STAFF_ROUND_SECONDS = 1800.0
+DESK_SECONDS = 20.0  # how long after the exit the person has been stopped and checked
 
 
 @dataclass
@@ -48,6 +50,10 @@ class RunTrace:
     bills_sent: int = 0
     bill_units: dict[str, int] = field(default_factory=dict)
     skipped_picks: int = 0
+    desk_stuck: int = (
+        0  # cases the desk left in review because the camera could not tell people apart
+    )
+    desk_closed: dict[str, int] = field(default_factory=dict)  # outcome -> cases
     log: list[str] = field(default_factory=list)
 
 
@@ -94,7 +100,11 @@ class Engine:
         close_at: float,
         app_url: str,
         staff_round: float = STAFF_ROUND_SECONDS,
+        desk: bool = False,
+        pay_when_stopped: float = 0.7,
     ) -> None:
+        self.desk = desk
+        self.pay_when_stopped = pay_when_stopped
         self.store = store
         self.noise = noise
         self.rng = random.Random(f"{seed}:noise")
@@ -103,6 +113,10 @@ class Engine:
         self.clock = SimClock()
         identity = IdentityService(connect_with(app_url), clock=self.clock)
         self.ledger = LedgerService(connect_with(app_url), identity, clock=self.clock)
+        self.paid_after_stop: dict[str, dict[str, int]] = defaultdict(lambda: defaultdict(int))
+        if desk:
+            self.cases = CaseService(connect_with(app_url), identity, clock=self.clock)
+            self.reviewer = self._hire_reviewer(identity)
         self.trace = RunTrace()
         self.outcomes: dict[str, VisitOutcome] = {}
         self.groups: dict[str, list[str]] = defaultdict(list)
@@ -118,6 +132,17 @@ class Engine:
         self._misplaced_known: dict[tuple[str, str], int] = defaultdict(int)  # ledger knows
         self._heap: list[tuple[float, int, int, object]] = []
         self._seq = 0
+
+    def _hire_reviewer(self, identity: IdentityService):
+        """A security reviewer for this store, created the same way an operator would."""
+        sid = self.store.store_id
+        password = f"desk-{uuid.uuid4().hex}"
+        identity.bootstrap_admin(username=f"admin-{sid}", password=password, store_id=sid)
+        admin = identity.login(f"admin-{sid}", password).actor
+        identity.create_user(
+            admin, username=f"desk-{sid}", password=password, role="reviewer", store_id=sid
+        )
+        return identity.login(f"desk-{sid}", password).actor
 
     # ------------------------------------------------------------------ scheduling
 
@@ -272,6 +297,71 @@ class Engine:
             out.review_entry_ids = result.escalation.entry_ids
             out.review_units = sum(n for _, n in result.escalation.items)
         self.trace.log.append(f"{at:8.1f} {visit.visit_id} leaves, review={out.review_units}")
+        if self.desk and result.escalation:
+            case_id = result.escalation.case_id
+            self._push(at + DESK_SECONDS, _FOLLOW_UP, lambda: self._desk(visit, case_id))
+
+    # ------------------------------------------------------------------ security desk
+
+    def _group_unpaid(self, key: str) -> dict[str, int]:
+        held: dict[str, int] = defaultdict(int)
+        for vid in self.groups[key]:
+            for sku, qty in self.outcomes[vid].held_at_exit.items():
+                held[sku] += qty
+        gone = {
+            sku: held[sku] - self.paid[key][sku] - self.paid_after_stop[key][sku] for sku in held
+        }
+        return {sku: n for sku, n in gone.items() if n > 0}
+
+    def _desk(self, visit: Visit, case_id) -> None:
+        """The person is stopped at the exit and checked. What happens depends on the truth:
+        they pay for what they carry, or nothing is found, or they cannot produce it."""
+        detail = self.cases.get_case(self.reviewer, case_id)
+        self.cases.start_review(self.reviewer, case_id)
+        if detail.tied_candidates > 1:
+            # the camera could not tell people apart: a person must look at the video first
+            self.trace.desk_stuck += 1
+            return
+        unpaid = self._group_unpaid(visit.key)
+        stopped = f"{self._now():8.1f} {visit.visit_id}"
+        if not unpaid:
+            self.cases.resolve(
+                self.reviewer, case_id, Outcome.FALSE_ALARM, "checked at the exit, nothing found"
+            )
+            self._tally("false_alarm", f"{stopped} stopped: nothing found")
+        elif self.rng.random() < self.pay_when_stopped:
+            members = self.groups[visit.key]
+            self.ledger.record_pos_bill(
+                store_id=self.store.store_id,
+                counter_id="c1",
+                billed_at=self.clock.now,
+                lines=[(self.store.sku_id[s], n) for s, n in unpaid.items()],
+                track_ids=self._bill_tracks(members),
+            )
+            self.trace.bills_sent += 1
+            for sku, qty in unpaid.items():
+                self.paid_after_stop[visit.key][sku] += qty
+                self.trace.bill_units[sku] = self.trace.bill_units.get(sku, 0) + qty
+            if self._case_is_open(case_id):  # the bill did not close it by itself
+                self.cases.resolve(
+                    self.reviewer, case_id, Outcome.LOSS_CONFIRMED, "bill did not match this case"
+                )
+                self._tally("loss_confirmed", f"{stopped} paid but case stayed open")
+            else:
+                self._tally("paid_after_check", f"{stopped} stopped and paid {unpaid}")
+        else:
+            self.cases.resolve(
+                self.reviewer, case_id, Outcome.LOSS_CONFIRMED, "stopped at the exit, not produced"
+            )
+            self._tally("loss_confirmed", f"{stopped} stopped: units not produced {unpaid}")
+
+    def _case_is_open(self, case_id) -> bool:
+        state = self.cases.get_case(self.reviewer, case_id).summary.state
+        return state in (CaseState.OPEN, CaseState.IN_REVIEW)
+
+    def _tally(self, outcome: str, line: str) -> None:
+        self.trace.desk_closed[outcome] = self.trace.desk_closed.get(outcome, 0) + 1
+        self.trace.log.append(line)
 
     # --------------------------------------------------------------------- sensors
 

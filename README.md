@@ -5,10 +5,10 @@ stock ledger that links unbilled shelf removals to a checkout (M3). Requirements
 (`docs/`). Alerts always say "review needed"; nothing ever charges or accuses a customer
 automatically.
 
-**Status: Task 4 (simulator) done.** On top of the foundation, the identity service and the ledger
-core there is now a simulator: a fake store with fake shoppers, fake cameras and a referee that
-knows the truth. It tests the ledger long before any real camera exists. No camera, tracker or
-cart logic and no AI yet.
+**Status: Task 5 (case service) done.** On top of the foundation, identity, ledger and simulator
+there is now the life of a review case: a reviewer opens the alert, sees what was taken and when,
+which camera minutes to watch, and closes it with a written reason. No camera, tracker or cart
+logic and no AI yet.
 
 ## Layout
 
@@ -16,6 +16,7 @@ cart logic and no AI yet.
 docs/       SRS, threat model, runbooks
 src/shelfledger/identity/   identity service (Python package)
 src/shelfledger/ledger/     ledger service: stock, entries, cases, daily audit
+src/shelfledger/cases/      case service: look at a review case and close it
 services/   reserved for the runnable service entry points (cart, shelf, ledger) in later tasks
 src/shelfledger/simulator/  fake store, people and sensors, plus the referee
 simulator/  reserved for recorded scenario files
@@ -136,6 +137,46 @@ Assumptions of this version: counts start from the opening stock of each lane an
 recorded from go-live; a bill clears units only when the paying customer's tracks are given
 (otherwise a stranger's bill could clear someone else's unit, and the audit reports a mismatch).
 
+## Case service
+
+Python package `shelfledger.cases`. When a person leaves with unbilled units the ledger opens a
+**case** ("review needed"). The case now carries what a reviewer needs:
+
+- what was taken, how many, from which rack, and at what time;
+- when the person crossed the exit line;
+- **which camera minutes to watch**: one clip window around every pick-up (the camera over that
+  rack) and one around the exit line, each with a start and an end time. A clip is a reference and
+  a time window; the video itself comes from the camera in a later task. Every clip expires
+  (30 days by default, `LedgerSettings.evidence_days`) and `purge_expired_evidence` removes it;
+- a note when the camera could not tell people apart, and a note that no put-back or
+  wrong-rack record exists for these units. Anonymous tracks are never shown.
+
+```
+Open  -> InReview  -> Closed     paid_after_check   the customer paid
+                   -> Dismissed  false_alarm        nothing was wrong
+                   -> Confirmed  loss_confirmed     the units are really missing
+Open  -> Closed                  a bill for the flagged person closes it by itself
+```
+
+How a case is closed:
+
+- **The person pays at the exit.** The bill clears the flagged units and the case closes by
+  itself. Only units whose most likely taker is the payer are settled, so a stranger's bill can
+  never close someone else's case, and a payer's own flagged units are settled before anything
+  else. A reviewer can also close a case with a named bill; the bill must pay for every open unit
+  and cannot be used twice.
+- **False alarm.** The units count as back on the rack. When the camera count shows them again,
+  the daily audit agrees again.
+- **Loss confirmed.** The units stay as explained losses until a manager writes them off. The
+  case says that units are missing; it never names or accuses a person.
+
+Rules: only `reviewer` and `manager` can see, take and decide cases, and only in their own store;
+strangers cannot tell a missing case from a real one. A case must be taken (`start_review`)
+before it can be decided, two people cannot take or decide it at once, and every decision needs a
+written reason of 3 to 500 characters. The database refuses impossible changes (a closed case
+never changes again) and the audit log records who viewed the case, who looked at the evidence,
+who decided and why.
+
 ## Simulator
 
 Python package `shelfledger.simulator`. It plays a shopping day against the real ledger and the
@@ -147,6 +188,7 @@ then compares the ledger with the truth.
 shelfledger-simulate scenarios                          # the shopping stories
 shelfledger-simulate run --noise realistic --days 5     # perfect | realistic | harsh
 shelfledger-simulate sweep camera_miss 0,0.1,0.2        # vary one sensor setting
+shelfledger-simulate run --desk                          # a reviewer checks every flagged person
 ```
 
 It needs `APP_DATABASE_URL` and a migrated database, like the tests. Every run uses a brand-new
@@ -161,6 +203,13 @@ family bill that misses a unit.
 **Sensor mistakes** you can set: tracker confusion and dropout, camera misses and miscounts,
 lost tracks (a person gets a new anonymous track), put-backs and misplaced units not recognised,
 staff who do not find a misplaced unit.
+
+**The security desk** (`--desk`): every flagged person is stopped and checked at the exit. If
+they really carry unpaid units they pay (70% of the time, otherwise the loss is confirmed); if
+nothing is found the case is dismissed as a false alarm. When the camera saw a tie the case is
+left with a person instead of being dismissed by a guess. With realistic sensors a 3-day run
+(222 shopper groups) closed 23 cases as paid, 7 as false alarms and 13 as losses, left 16 tie
+cases for a person to look at, and had no safety failures.
 
 **Two kinds of checks.** Safety rules must hold under any noise, so a failure is a bug: every
 unit the camera saw leave has exactly one entry; nothing is cleared that was not billed; the

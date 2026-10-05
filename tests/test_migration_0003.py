@@ -294,6 +294,7 @@ def test_events_get_an_exact_order(owner_conn):
 
 
 def test_downgrade_to_0002_keeps_what_fits_and_upgrade_returns(alembic_cfg, owner_url):
+    command.downgrade(alembic_cfg, "0003")  # data below is written in the 0003 layout
     with psycopg.connect(owner_url) as conn:
         lane_id = _lane(conn)
         event_id = _event(conn, lane_id, 10, 8)

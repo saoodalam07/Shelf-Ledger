@@ -33,6 +33,9 @@ def _database_url() -> str:
 
 
 def describe(summary: Summary) -> dict[str, float | int]:
+    def desk(outcome: str) -> int:
+        return sum(card.desk_outcomes.get(outcome, 0) for card in summary.cards)
+
     return {
         "days": summary.days,
         "people_groups": summary.total("groups"),
@@ -46,6 +49,16 @@ def describe(summary: Summary) -> dict[str, float | int]:
         "units_found_late_by_sweep": summary.total("late_units"),
         "days_audit_flagged": summary.audit_flagged_days,
         "safety_failures": len(summary.invariant_failures),
+        **(
+            {
+                "desk_paid_after_check": desk("paid_after_check"),
+                "desk_false_alarms_cleared": desk("false_alarm"),
+                "desk_losses_confirmed": desk("loss_confirmed"),
+                "desk_cases_left_for_a_person": summary.total("desk_stuck"),
+            }
+            if any(card.desk_used for card in summary.cards)
+            else {}
+        ),
     }
 
 
@@ -78,6 +91,11 @@ def main(argv: list[str] | None = None) -> int:
         p.add_argument("--seed", type=int, default=0, help="first seed; each day adds one")
         p.add_argument("--scenario", choices=sorted(SCENARIOS), help="play only this story")
         p.add_argument("--json", action="store_true", help="machine readable output")
+        p.add_argument(
+            "--desk",
+            action="store_true",
+            help="a security reviewer stops and checks every flagged person at the exit",
+        )
     run.add_argument("--noise", choices=sorted(PRESETS), default="realistic")
     sweep.add_argument("--base", choices=sorted(PRESETS), default="perfect")
 
@@ -91,7 +109,12 @@ def main(argv: list[str] | None = None) -> int:
     seeds = range(args.seed, args.seed + args.days)
     if args.command == "run":
         summary = run_campaign(
-            url, seeds, PRESETS[args.noise](), visits=args.visits, only=args.scenario
+            url,
+            seeds,
+            PRESETS[args.noise](),
+            visits=args.visits,
+            only=args.scenario,
+            desk=args.desk,
         )
         data = describe(summary)
         print(json.dumps(data, indent=2) if args.json else _table([(args.noise, data)]))
@@ -104,7 +127,9 @@ def main(argv: list[str] | None = None) -> int:
     base = PRESETS[args.base]()
     for text in args.values.split(","):
         noise = dataclasses.replace(base, **{args.knob: float(text)})
-        summary = run_campaign(url, seeds, noise, visits=args.visits, only=args.scenario)
+        summary = run_campaign(
+            url, seeds, noise, visits=args.visits, only=args.scenario, desk=args.desk
+        )
         rows.append((f"{args.knob}={text}", describe(summary)))
         failed = failed or bool(summary.invariant_failures)
     if args.json:

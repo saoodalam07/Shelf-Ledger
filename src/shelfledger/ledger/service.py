@@ -70,6 +70,51 @@ def _aware(moment: datetime) -> datetime:
     return moment
 
 
+def move_entries(
+    conn: psycopg.Connection,
+    entry_ids: Sequence[UUID],
+    to_state: S,
+    *,
+    from_states: Sequence[S],
+    ref: str,
+    now: datetime,
+    misplaced_lane_id: UUID | None = None,
+    case_id: UUID | None = None,
+    user_id: UUID | None = None,
+    ip: str | None = None,
+) -> list[UUID]:
+    """Change the state of entries and write one audit row per entry, atomically."""
+    if not entry_ids:
+        return []
+    finished = now if to_state in (S.CLEARED, S.RETURNED) else None
+    rows = conn.execute(
+        "UPDATE ledger_entry SET state = %s, resolved_at = %s, resolution_ref = %s, "
+        "misplaced_lane_id = COALESCE(%s, misplaced_lane_id), "
+        "case_id = COALESCE(%s, case_id) "
+        "WHERE entry_id = ANY(%s) AND state = ANY(%s) RETURNING entry_id",
+        (
+            to_state.value,
+            finished,
+            ref,
+            misplaced_lane_id,
+            case_id,
+            list(entry_ids),
+            [s.value for s in from_states],
+        ),
+    ).fetchall()
+    moved = [row[0] for row in rows]
+    for entry_id in moved:
+        audit.record(
+            conn,
+            action=_AUDIT_ACTION[to_state],
+            object=f"ledger_entry:{entry_id}",
+            user_id=user_id,
+            reason=ref,
+            ip=ip,
+        )
+    return moved
+
+
 class LedgerService:
     def __init__(
         self,
@@ -397,35 +442,17 @@ class LedgerService:
         case_id: UUID | None = None,
         ip: str | None = None,
     ) -> list[UUID]:
-        """Change the state of entries and write one audit row per entry, atomically."""
-        if not entry_ids:
-            return []
-        finished = now if to_state in (S.CLEARED, S.RETURNED) else None
-        rows = conn.execute(
-            "UPDATE ledger_entry SET state = %s, resolved_at = %s, resolution_ref = %s, "
-            "misplaced_lane_id = COALESCE(%s, misplaced_lane_id), "
-            "case_id = COALESCE(%s, case_id) "
-            "WHERE entry_id = ANY(%s) AND state = ANY(%s) RETURNING entry_id",
-            (
-                to_state.value,
-                finished,
-                ref,
-                misplaced_lane_id,
-                case_id,
-                list(entry_ids),
-                [s.value for s in from_states],
-            ),
-        ).fetchall()
-        moved = [row[0] for row in rows]
-        for entry_id in moved:
-            audit.record(
-                conn,
-                action=_AUDIT_ACTION[to_state],
-                object=f"ledger_entry:{entry_id}",
-                reason=ref,
-                ip=ip,
-            )
-        return moved
+        return move_entries(
+            conn,
+            entry_ids,
+            to_state,
+            from_states=from_states,
+            ref=ref,
+            now=now,
+            misplaced_lane_id=misplaced_lane_id,
+            case_id=case_id,
+            ip=ip,
+        )
 
     @staticmethod
     def _pending_for(
@@ -435,12 +462,15 @@ class LedgerService:
         quantity: int,
         track_ids: Sequence[UUID] | None,
         states: Sequence[S] = (S.PENDING,),
+        *,
+        rank_one_only: bool = False,
     ) -> list[UUID]:
         """Oldest matching entries first. Rows another worker holds are skipped, not waited on,
         so two bills at the same time take different units."""
         track_filter = (
             "AND EXISTS (SELECT 1 FROM entry_candidate c "
-            "WHERE c.entry_id = e.entry_id AND c.track_id = ANY(%s))"
+            "WHERE c.entry_id = e.entry_id AND c.track_id = ANY(%s)"
+            + (" AND c.rank = 1)" if rank_one_only else ")")
             if track_ids
             else ""
         )
@@ -575,9 +605,65 @@ class LedgerService:
         now: datetime,
         ip: str | None,
     ) -> ClearResult:
-        ids = self._pending_for(conn, store_id, sku_id, quantity, track_ids)
-        cleared = self._move(conn, ids, S.CLEARED, from_states=[S.PENDING], ref=ref, now=now, ip=ip)
+        # A person already flagged at the exit who now pays is settling that case first.
+        # Only units whose most likely taker is the payer count, so a stranger's bill cannot
+        # hide a case, and the payer's own flagged units never get skipped in favour of
+        # someone else's units that merely list the payer as a bystander.
+        flagged = self._pending_for(
+            conn,
+            store_id,
+            sku_id,
+            quantity,
+            track_ids,
+            states=(S.OPEN_CASE,),
+            rank_one_only=True,
+        )
+        settled = self._move(
+            conn, flagged, S.CLEARED, from_states=[S.OPEN_CASE], ref=ref, now=now, ip=ip
+        )
+        self._close_paid_cases(conn, settled, ref, now, ip)
+        left = quantity - len(settled)
+        cleared = list(settled)
+        if left:
+            ids = self._pending_for(conn, store_id, sku_id, left, track_ids)
+            cleared += self._move(
+                conn, ids, S.CLEARED, from_states=[S.PENDING], ref=ref, now=now, ip=ip
+            )
         return ClearResult(cleared=tuple(cleared), shortfall=quantity - len(cleared))
+
+    @staticmethod
+    def _close_paid_cases(
+        conn: psycopg.Connection, entry_ids: Sequence[UUID], ref: str, now: datetime, ip: str | None
+    ) -> None:
+        """A case whose every unit has been paid for closes by itself."""
+        if not entry_ids:
+            return
+        rows = conn.execute(
+            "SELECT DISTINCT case_id FROM ledger_entry WHERE entry_id = ANY(%s) "
+            "AND case_id IS NOT NULL",
+            (list(entry_ids),),
+        ).fetchall()
+        for (case_id,) in rows:
+            still_open = conn.execute(
+                "SELECT count(*) FROM ledger_entry WHERE case_id = %s AND state = 'OpenCase'",
+                (case_id,),
+            ).fetchone()[0]
+            if still_open:
+                continue
+            closed = conn.execute(
+                "UPDATE case_record SET state = 'Closed', outcome = 'paid_after_check', "
+                "decision = %s, closed_at = %s, updated_at = %s "
+                "WHERE case_id = %s AND state IN ('Open', 'InReview') RETURNING case_id",
+                (f"paid: {ref}", now, now, case_id),
+            ).fetchone()
+            if closed:
+                audit.record(
+                    conn,
+                    action="case.closed",
+                    object=f"case_record:{case_id}",
+                    reason=f"paid_after_check: {ref}",
+                    ip=ip,
+                )
 
     def clear_units(
         self,
@@ -768,10 +854,14 @@ class LedgerService:
         note: str,
         now: datetime,
         ip: str | None,
+        *,
+        source: str,
+        exit_at: datetime | None = None,
     ) -> Escalation | None:
-        """Turn Pending entries into one review case. The wording is always 'review needed'."""
+        """Turn Pending entries into one review case. The wording is always 'review needed'.
+        The case also records which camera minutes show the pick-up (and the exit line)."""
         locked = conn.execute(
-            "SELECT e.entry_id, sk.name FROM ledger_entry e "
+            "SELECT e.entry_id, sk.name, l.store_id, l.lane_id, s.ts FROM ledger_entry e "
             "JOIN shelf_event s ON s.event_id = e.event_id "
             "JOIN lane l ON l.lane_id = s.lane_id JOIN sku sk ON sk.sku_id = l.sku_id "
             "WHERE e.entry_id = ANY(%s) AND e.state = 'Pending' "
@@ -782,13 +872,14 @@ class LedgerService:
             return None
         ids = [row[0] for row in locked]
         items: dict[str, int] = {}
-        for _, name in locked:
+        for _, name, _, _, _ in locked:
             items[name] = items.get(name, 0) + 1
         summary = ", ".join(f"{qty} x {name}" for name, qty in items.items())
         reason = f"review needed: {note} ({summary}). This is a check, not a finding."
         case_id = conn.execute(
-            "INSERT INTO case_record (entry_id, reason) VALUES (%s, %s) RETURNING case_id",
-            (ids[0], reason),
+            "INSERT INTO case_record (entry_id, reason, store_id, source, exit_at, "
+            "created_at, updated_at) VALUES (%s, %s, %s, %s, %s, %s, %s) RETURNING case_id",
+            (ids[0], reason, locked[0][2], source, exit_at, now, now),
         ).fetchone()[0]
         self._move(
             conn,
@@ -800,10 +891,46 @@ class LedgerService:
             case_id=case_id,
             ip=ip,
         )
+        self._attach_clips(conn, case_id, {(row[3], row[4]) for row in locked}, exit_at, now)
         audit.record(
             conn, action="ledger.case.opened", object=f"case_record:{case_id}", reason=reason, ip=ip
         )
         return Escalation(case_id, tuple(ids), tuple(items.items()), reason)
+
+    def _attach_clips(
+        self,
+        conn: psycopg.Connection,
+        case_id: UUID,
+        picks: set[tuple[UUID, datetime]],
+        exit_at: datetime | None,
+        now: datetime,
+    ) -> None:
+        """One clip reference per pick-up (the camera over that lane) and one for the exit line.
+        A clip is a reference plus a time window; the video itself comes from the camera later.
+        Every clip expires."""
+        before = timedelta(seconds=self._s.clip_seconds_before)
+        after = timedelta(seconds=self._s.clip_seconds_after)
+        expiry = now + timedelta(days=self._s.evidence_days)
+        for lane_id, picked_at in sorted(picks, key=lambda p: (p[1], str(p[0]))):
+            conn.execute(
+                "INSERT INTO evidence (case_id, kind, lane_id, clip_ref, clip_start, clip_end, "
+                "retain_until, created_at) VALUES (%s, 'pickup', %s, %s, %s, %s, %s, %s)",
+                (
+                    case_id,
+                    lane_id,
+                    f"lane:{lane_id}",
+                    picked_at - before,
+                    picked_at + after,
+                    expiry,
+                    now,
+                ),
+            )
+        if exit_at is not None:
+            conn.execute(
+                "INSERT INTO evidence (case_id, kind, clip_ref, clip_start, clip_end, "
+                "retain_until, created_at) VALUES (%s, 'exit', 'line:exit', %s, %s, %s, %s)",
+                (case_id, exit_at - before, exit_at + after, expiry, now),
+            )
 
     def record_line_crossing(
         self,
@@ -864,7 +991,13 @@ class LedgerService:
                 ]
                 if ids:
                     escalation = self._open_case(
-                        conn, ids, "units not billed before the exit line", now, ip
+                        conn,
+                        ids,
+                        "units not billed before the exit line",
+                        now,
+                        ip,
+                        source="exit",
+                        exit_at=ts,
                     )
             return CrossingResult(crossing_id=crossing_id, escalation=escalation)
 
@@ -891,6 +1024,7 @@ class LedgerService:
                     f"{self._s.max_pending_minutes} minutes",
                     now,
                     ip,
+                    source="sweep",
                 )
                 if case is not None:
                     cases.append(case)

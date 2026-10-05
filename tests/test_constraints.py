@@ -91,7 +91,8 @@ def test_case_rejects_invalid_state(owner_conn):
     entry_id = _entry(owner_conn)
     with pytest.raises(errors.CheckViolation):
         owner_conn.execute(
-            "INSERT INTO case_record (entry_id, state, reason) VALUES (%s, 'Guilty', 'x')",
+            "INSERT INTO case_record (entry_id, state, reason, store_id, source) "
+            "VALUES (%s, 'Guilty', 'x', 's', 'sweep')",
             (entry_id,),
         )
 
@@ -101,7 +102,8 @@ def test_case_decision_required_to_confirm_or_dismiss(owner_conn, state):
     entry_id = _entry(owner_conn)
     with pytest.raises(errors.CheckViolation):
         owner_conn.execute(
-            "INSERT INTO case_record (entry_id, state, reason) VALUES (%s, %s, 'review needed')",
+            "INSERT INTO case_record (entry_id, state, reason, store_id, source) "
+            "VALUES (%s, %s, 'review needed', 's', 'sweep')",
             (entry_id, state),
         )
 
@@ -110,8 +112,9 @@ def test_case_confirmed_with_decision_is_accepted(owner_conn):
     entry_id = _entry(owner_conn)
     user_id = _user(owner_conn)
     owner_conn.execute(
-        "INSERT INTO case_record (entry_id, state, reason, decision, decided_by) "
-        "VALUES (%s, 'Confirmed', 'review needed', 'upheld after clip review', %s)",
+        "INSERT INTO case_record (entry_id, state, reason, decision, decided_by, store_id, "
+        "source, outcome, closed_at) VALUES (%s, 'Confirmed', 'review needed', "
+        "'upheld after clip review', %s, 's', 'sweep', 'loss_confirmed', now())",
         (entry_id, user_id),
     )
 

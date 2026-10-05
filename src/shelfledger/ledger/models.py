@@ -26,6 +26,17 @@ class LedgerSettings:
     # A person cannot plausibly shop longer than this. A unit still Pending after it is
     # sent to review by the daily audit even if nobody was seen at the exit line.
     max_pending_minutes: int = 240
+    # Evidence clips: how much video around the moment is kept, and for how many days.
+    clip_seconds_before: int = 30
+    clip_seconds_after: int = 30
+    evidence_days: int = 30
+
+    def __post_init__(self) -> None:
+        for name in ("max_pending_minutes", "clip_seconds_before", "clip_seconds_after"):
+            if getattr(self, name) <= 0:
+                raise ValueError(f"{name} must be positive")
+        if not 1 <= self.evidence_days <= 3650:
+            raise ValueError("evidence_days must be between 1 and 3650")
 
 
 @dataclass(frozen=True)

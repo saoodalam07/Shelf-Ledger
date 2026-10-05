@@ -45,6 +45,12 @@ class Scorecard:
     audit_status: dict[str, int] = field(default_factory=dict)
     unexplained_units: int = 0
     invariant_failures: list[str] = field(default_factory=list)
+    desk_used: bool = False
+    desk_outcomes: dict[str, int] = field(default_factory=dict)  # how the desk closed cases
+    desk_stuck: int = 0  # cases left with a person because the camera saw a tie
+    case_states: dict[str, int] = field(default_factory=dict)
+    exit_cases_untouched: int = 0  # exit cases nobody at the desk took
+    sweep_units: int = 0  # units that reached review through the daily sweep
 
     @property
     def recall(self) -> float:
@@ -82,6 +88,11 @@ class Scorecard:
         bad_audit = {k: v for k, v in self.audit_status.items() if k not in ("ok", "explained")}
         if bad_audit or self.unexplained_units:
             found.append(f"audit={bad_audit} unexplained={self.unexplained_units}")
+        if self.desk_used:
+            if self.exit_cases_untouched:
+                found.append(f"{self.exit_cases_untouched} exit case(s) never reached the desk")
+            if self.case_states.get("InReview", 0) != self.desk_stuck:
+                found.append(f"cases in review={self.case_states.get('InReview', 0)}")
         for state in ("Pending", "Misplaced"):
             if self.states.get(state):
                 found.append(f"{self.states[state]} unit(s) left {state}")
@@ -126,6 +137,22 @@ def score(engine: Engine, report: AuditReport) -> Scorecard:
             (store.store_id,),
         ).fetchall():
             first_choice[entry_id].add(track_id)
+        card.case_states = dict(
+            conn.execute(
+                "SELECT state, count(*) FROM case_record WHERE store_id = %s GROUP BY state",
+                (store.store_id,),
+            ).fetchall()
+        )
+        card.exit_cases_untouched = conn.execute(
+            "SELECT count(*) FROM case_record WHERE store_id = %s AND source = 'exit' "
+            "AND state = 'Open'",
+            (store.store_id,),
+        ).fetchone()[0]
+        card.sweep_units = conn.execute(
+            "SELECT count(*) FROM ledger_entry e JOIN case_record c ON c.case_id = e.case_id "
+            "WHERE c.store_id = %s AND c.source = 'sweep'",
+            (store.store_id,),
+        ).fetchone()[0]
         card.invariant_failures = _invariants(conn, engine, names)
 
     # ---- what really happened, per group (people sharing one bill count as one)
@@ -140,7 +167,8 @@ def score(engine: Engine, report: AuditReport) -> Scorecard:
                 held[sku] += qty
         unpaid = {s: held[s] - engine.paid[key][s] for s in held if held[s] > engine.paid[key][s]}
         for sku, qty in unpaid.items():
-            truth[sku] += qty
+            # a person stopped at the desk who then paid is no longer a loss
+            truth[sku] += qty - min(qty, engine.paid_after_stop[key][sku])
         entries = tuple(e for vid in members for e in engine.outcomes[vid].review_entry_ids)
         reviewed = sum(engine.outcomes[vid].review_units for vid in members)
         info[key] = (sum(unpaid.values()), reviewed, entries)
@@ -186,7 +214,12 @@ def score(engine: Engine, report: AuditReport) -> Scorecard:
             "missed": max(wanted - open_units, 0),
         }
     card.open_units = sum(open_by_sku.values())
-    card.late_units = max(card.open_units - card.reviewed_units, 0)
+    card.late_units = (
+        card.sweep_units if engine.desk else max(card.open_units - card.reviewed_units, 0)
+    )
+    card.desk_used = engine.desk
+    card.desk_outcomes = dict(engine.trace.desk_closed)
+    card.desk_stuck = engine.trace.desk_stuck
     for line in report.lines:
         card.audit_status[line.status] = card.audit_status.get(line.status, 0) + 1
         card.unexplained_units += abs(line.unexplained or 0)
