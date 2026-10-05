@@ -25,6 +25,7 @@ dev = [
 
 [project.scripts]
 shelfledger-bootstrap-admin = "shelfledger.identity.bootstrap:main"
+shelfledger-simulate = "shelfledger.simulator.cli:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]

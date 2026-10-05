@@ -5,10 +5,10 @@ stock ledger that links unbilled shelf removals to a checkout (M3). Requirements
 (`docs/`). Alerts always say "review needed"; nothing ever charges or accuses a customer
 automatically.
 
-**Status: Task 3 (ledger core) done.** On top of the foundation (Task 1) and the identity service
-(Task 2) there is now the stock arithmetic (godown and rack), the life of every missing unit, the
-exit-line review case and the daily audit. No camera, tracker or cart logic and no AI yet; those
-come next and are tested first against a simulator.
+**Status: Task 4 (simulator) done.** On top of the foundation, the identity service and the ledger
+core there is now a simulator: a fake store with fake shoppers, fake cameras and a referee that
+knows the truth. It tests the ledger long before any real camera exists. No camera, tracker or
+cart logic and no AI yet.
 
 ## Layout
 
@@ -17,7 +17,8 @@ docs/       SRS, threat model, runbooks
 src/shelfledger/identity/   identity service (Python package)
 src/shelfledger/ledger/     ledger service: stock, entries, cases, daily audit
 services/   reserved for the runnable service entry points (cart, shelf, ledger) in later tasks
-simulator/  fake events with ground truth
+src/shelfledger/simulator/  fake store, people and sensors, plus the referee
+simulator/  reserved for recorded scenario files
 edge/       camera models (later)
 web/        dashboards
 infra/      db init script, Alembic migrations
@@ -134,6 +135,71 @@ Stock is received and written off only by a manager; floor staff and managers re
 Assumptions of this version: counts start from the opening stock of each lane and POS sales are
 recorded from go-live; a bill clears units only when the paying customer's tracks are given
 (otherwise a stranger's bill could clear someone else's unit, and the audit reports a mismatch).
+
+## Simulator
+
+Python package `shelfledger.simulator`. It plays a shopping day against the real ledger and the
+real database (through the `app_user` role only). The engine knows what people really do; the
+ledger is told only what a camera and tracker would report, with adjustable mistakes. A referee
+then compares the ledger with the truth.
+
+```bash
+shelfledger-simulate scenarios                          # the shopping stories
+shelfledger-simulate run --noise realistic --days 5     # perfect | realistic | harsh
+shelfledger-simulate sweep camera_miss 0,0.1,0.2        # vary one sensor setting
+```
+
+It needs `APP_DATABASE_URL` and a migrated database, like the tests. Every run uses a brand-new
+store ID, so runs never disturb each other. The same seed repeats a day exactly, and plans use a
+separate random stream from the noise, so one plan can be replayed under different noise.
+
+**Stories** (12): honest basket, browsing first, window shopper (puts it back), changed mind,
+walk-out, one hidden unit, wrong-rack misplacement, an honest customer next to a taker, a crowd at
+one rack, two people taking in the same second, a family with one trolley and one bill, and a
+family bill that misses a unit.
+
+**Sensor mistakes** you can set: tracker confusion and dropout, camera misses and miscounts,
+lost tracks (a person gets a new anonymous track), put-backs and misplaced units not recognised,
+staff who do not find a misplaced unit.
+
+**Two kinds of checks.** Safety rules must hold under any noise, so a failure is a bug: every
+unit the camera saw leave has exactly one entry; nothing is cleared that was not billed; the
+ledger creates no bills of its own; every case says "review needed" with no accusing words and has
+an audit-log entry; `person_track` holds nothing but anonymous data. Quality scores (recall,
+precision, false-alarm rate) depend on the sensors and show how the whole system degrades. With
+perfect sensors the ledger must match the truth exactly, for every story and for mixed days;
+that is a test.
+
+Units of one product are interchangeable, so the referee judges per person (or per trolley group)
+and per product. When two people take in the same second the camera cannot tell them apart; the
+case then lists both and is counted as a tie, not as a miss and not as a false alarm.
+
+**What the simulator found** (it led to two fixes in the ledger, both covered by tests):
+
+- A bill used to clear the oldest unit that listed the payer, even if the camera was far more sure
+  a stranger took it. Now it clears the unit the payer most likely took first.
+- When the camera cannot separate two people, a unit used to be reviewed when the first of them
+  left. Now it waits until all of them have left, so a person who is still in the shop and about
+  to pay is not flagged.
+
+**Measured weak spots** (4 days of 60 shopping stories, one setting changed at a time, the rest
+perfect; run `sweep` to reproduce):
+
+| Setting | Recall | Precision | Meaning |
+| --- | --- | --- | --- |
+| tracker confusion at its worst | 88% | 83% | wrong person sometimes flagged |
+| real taker missing from the list, 15% | 97% | 96% | small effect |
+| camera misses 15% of changes | 98% | 55% | a missed pick later shows up as a drop nobody explains |
+| camera miscounts by one, 5% | 98% | 68% | a phantom drop opens a review |
+| put-back not recognised, 50% | 100% | 69% | person is reviewed for something they put back |
+| wrong-rack unit not recognised, 50% | 100% | 89% | the unit is reviewed instead of returned |
+| tracks lost, 15% | 90% | 100% | the sweep finds those units hours later, about 11 per 4 days |
+
+Under the `realistic` preset (5 days, 358 shopper groups, 72 with unpaid units) recall is about
+96% and precision about 69%; under `harsh` recall is about 83% and precision 49%. There were no
+safety failures in any run. Known limits that these numbers point to: a rise on a rack is not yet
+treated as evidence of a put-back, and a unit paid for before the camera saw it leave can still
+open a late review.
 
 ## Rules
 

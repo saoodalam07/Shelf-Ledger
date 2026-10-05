@@ -385,10 +385,23 @@ def test_an_honest_customer_who_paid_never_triggers_a_review(ledger, world, pick
     assert crossing.escalation is None
 
 
-def test_tied_candidates_each_trigger_on_their_own_exit(ledger, world, pick, clock, entry_state):
+def test_tied_candidates_are_reviewed_only_after_all_of_them_left(
+    ledger, world, pick, clock, entry_state
+):
     event = pick(world.lane_choc, 5, 4, (world.a, 0.5), (world.b, 0.5), (world.c, 0.1))
     first = ledger.record_line_crossing(world.b, "exit", "outbound", clock.now).escalation
-    assert first is not None and entry_state(event.entry_ids[0]) == "OpenCase"
+    assert first is None and entry_state(event.entry_ids[0]) == "Pending"  # a is still inside
+    second = ledger.record_line_crossing(world.a, "exit", "outbound", clock.now).escalation
+    assert second is not None and entry_state(event.entry_ids[0]) == "OpenCase"
+
+
+def test_a_tied_candidate_who_pays_after_the_other_left_is_not_flagged(
+    ledger, world, pick, bill, clock, entry_state
+):
+    event = pick(world.lane_choc, 5, 4, (world.a, 0.5), (world.b, 0.5))
+    assert ledger.record_line_crossing(world.b, "exit", "outbound", clock.now).escalation is None
+    bill([(world.choc.sku_id, 1)], [world.a])
+    assert entry_state(event.entry_ids[0]) == "Cleared"
     assert ledger.record_line_crossing(world.a, "exit", "outbound", clock.now).escalation is None
 
 
@@ -466,3 +479,25 @@ def test_each_old_event_gets_its_own_case(ledger, world, pick, clock, store):
     clock.advance(minutes=300)
     cases = ledger.sweep_stale(store)
     assert len(cases) == 2 and cases[0].case_id != cases[1].case_id
+
+
+# ------------------------------------------------- the best-ranked unit is cleared first
+
+
+def test_bill_clears_the_unit_the_payer_most_likely_took_not_just_the_oldest(
+    ledger, world, pick, bill, entry_state
+):
+    # Older unit: the camera was sure it was b's.  Newer unit: the camera was sure it was a's.
+    older = pick(world.lane_lays, 10, 9, (world.b, 0.9), (world.a, 0.2))
+    newer = pick(world.lane_lays, 9, 8, (world.a, 0.9), (world.b, 0.2))
+    bill([(world.lays.sku_id, 1)], tracks=[world.a])
+    assert entry_state(newer.entry_ids[0]) == "Cleared"
+    assert entry_state(older.entry_ids[0]) == "Pending"  # b's unit stays open
+
+
+def test_return_by_a_person_picks_that_persons_best_ranked_unit(ledger, world, pick, entry_state):
+    older = pick(world.lane_lays, 10, 9, (world.b, 0.9), (world.a, 0.2))
+    newer = pick(world.lane_lays, 9, 8, (world.a, 0.9), (world.b, 0.2))
+    ledger.record_return(world.lane_lays, 1, track_id=world.a)
+    assert entry_state(newer.entry_ids[0]) == "Returned"
+    assert entry_state(older.entry_ids[0]) == "Pending"
