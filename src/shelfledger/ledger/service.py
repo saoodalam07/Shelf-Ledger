@@ -444,8 +444,17 @@ class LedgerService:
             if track_ids
             else ""
         )
+        # With known tracks, the unit these people were MOST likely to take (best rank) goes
+        # first, so a bystander's bill cannot clear the unit that the camera tied to someone else.
+        rank_order = (
+            "(SELECT min(c.rank) FROM entry_candidate c "
+            "WHERE c.entry_id = e.entry_id AND c.track_id = ANY(%s)), "
+            if track_ids
+            else ""
+        )
         params: list = [[s.value for s in states], store_id, sku_id]
         if track_ids:
+            params.append(list(track_ids))
             params.append(list(track_ids))
         params.append(quantity)
         rows = conn.execute(
@@ -453,7 +462,7 @@ class LedgerService:
             "JOIN shelf_event s ON s.event_id = e.event_id "
             "JOIN lane l ON l.lane_id = s.lane_id "
             f"WHERE e.state = ANY(%s) AND l.store_id = %s AND l.sku_id = %s {track_filter} "
-            "ORDER BY s.ts, s.seq, e.unit_no LIMIT %s FOR UPDATE OF e SKIP LOCKED",
+            f"ORDER BY {rank_order}s.ts, s.seq, e.unit_no LIMIT %s FOR UPDATE OF e SKIP LOCKED",
             params,
         ).fetchall()
         return [row[0] for row in rows]
@@ -676,15 +685,22 @@ class LedgerService:
             if track_id
             else ""
         )
+        rank_order = (
+            "(SELECT min(c.rank) FROM entry_candidate c "
+            "WHERE c.entry_id = e.entry_id AND c.track_id = %s), "
+            if track_id
+            else ""
+        )
         params: list = [[s.value for s in states], lane_id]
         if track_id:
+            params.append(track_id)
             params.append(track_id)
         params.append(quantity)
         rows = conn.execute(
             "SELECT e.entry_id FROM ledger_entry e "
             "JOIN shelf_event s ON s.event_id = e.event_id "
             f"WHERE e.state = ANY(%s) AND s.lane_id = %s {track_filter} "
-            "ORDER BY (e.state = 'Misplaced') DESC, s.ts, s.seq, e.unit_no "
+            f"ORDER BY (e.state = 'Misplaced') DESC, {rank_order}s.ts, s.seq, e.unit_no "
             "LIMIT %s FOR UPDATE OF e SKIP LOCKED",
             params,
         ).fetchall()
@@ -800,7 +816,8 @@ class LedgerService:
     ) -> CrossingResult:
         """A person crossed the billing or exit line. Leaving through the exit with units that
         are still Pending opens one review case, but only for units this person is the most
-        likely taker of (rank 1, ties included). Other candidates are not touched."""
+        likely taker of (rank 1). When several people tie for rank 1, the unit waits until all of
+        them have left. Other candidates are not touched."""
         _aware(ts)
         if line not in ("billing", "exit") or direction not in ("inbound", "outbound"):
             raise InvalidEvent("Unknown line or direction.")
@@ -833,8 +850,16 @@ class LedgerService:
                         "JOIN entry_candidate c ON c.entry_id = e.entry_id "
                         "AND c.track_id = %s AND c.rank = 1 "
                         "WHERE e.state = 'Pending' AND l.store_id = %s "
+                        # A tie means the camera cannot tell the people apart. The unit waits
+                        # until every tied person has left, so nobody is flagged for a unit
+                        # that a person still inside the shop may yet pay for.
+                        "AND NOT EXISTS (SELECT 1 FROM entry_candidate t "
+                        "WHERE t.entry_id = e.entry_id AND t.rank = 1 AND t.track_id <> %s "
+                        "AND NOT EXISTS (SELECT 1 FROM line_crossing x "
+                        "WHERE x.track_id = t.track_id AND x.line = 'exit' "
+                        "AND x.direction = 'outbound')) "
                         "ORDER BY s.ts, s.seq, e.unit_no",
-                        (track_id, store_id),
+                        (track_id, store_id, track_id),
                     ).fetchall()
                 ]
                 if ids:
