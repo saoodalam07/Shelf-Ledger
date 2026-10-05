@@ -1,0 +1,277 @@
+"""The referee: compares what the ledger did with what really happened.
+
+Two kinds of checks:
+
+* Safety invariants must hold under any noise. A failure here is a bug in the system.
+* Quality scores (misses, false alarms) depend on how noisy the sensors are. They show how
+  good the whole system is, and how it degrades.
+
+Units of one product are interchangeable, so the referee judges per person (or per group that
+shares a trolley) and per product, never by pairing a particular unit with a particular person.
+"""
+
+from __future__ import annotations
+
+from collections import defaultdict
+from dataclasses import dataclass, field
+
+from shelfledger.ledger import AuditReport
+from shelfledger.simulator.engine import Engine
+
+BANNED_WORDS = ("thief", "theft", "stole", "steal", "shoplift", "guilty", "accuse", "criminal")
+TRACK_COLUMNS = {"track_id", "store_id", "group_id", "first_seen", "last_seen"}
+
+
+@dataclass
+class Scorecard:
+    groups: int = 0
+    unpaid_groups: int = 0  # groups that left with units they did not pay for
+    flagged_correctly: int = 0  # TP: unpaid group, review raised at exit
+    missed_at_exit: int = 0  # FN: unpaid group, no review at exit
+    false_alarms: int = 0  # FP: nothing unpaid, review raised anyway
+    quiet_honest: int = 0  # TN
+    unpaid_units: int = 0
+    reviewed_units: int = 0  # units in review cases raised at exit
+    over_units: int = 0  # reviewed beyond what was really unpaid
+    under_units: int = 0  # unpaid but not reviewed at exit
+    tied_covered: int = (
+        0  # unpaid group not flagged itself, but listed as a tied candidate of a case
+    )
+    tied_alarms: int = 0  # review at an honest exit for a unit the camera could not assign
+    open_units: int = 0  # units in review cases at the end of the day (exit or sweep)
+    late_units: int = 0  # reviewed by the sweep, not at the exit
+    per_sku: dict[str, dict[str, int]] = field(default_factory=dict)
+    states: dict[str, int] = field(default_factory=dict)
+    audit_status: dict[str, int] = field(default_factory=dict)
+    unexplained_units: int = 0
+    invariant_failures: list[str] = field(default_factory=list)
+
+    @property
+    def recall(self) -> float:
+        hit = self.flagged_correctly + self.tied_covered
+        return hit / self.unpaid_groups if self.unpaid_groups else 1.0
+
+    @property
+    def precision(self) -> float:
+        raised = self.flagged_correctly + self.false_alarms
+        return self.flagged_correctly / raised if raised else 1.0
+
+    @property
+    def false_alarm_rate(self) -> float:
+        honest = self.false_alarms + self.quiet_honest
+        return self.false_alarms / honest if honest else 0.0
+
+    @property
+    def unit_coverage(self) -> float:
+        """Share of truly unpaid units that sit in a review case by the end of the day."""
+        covered = sum(row["covered"] for row in self.per_sku.values())
+        return covered / self.unpaid_units if self.unpaid_units else 1.0
+
+    def deviations(self) -> list[str]:
+        """What differs from a flawless run. Empty means the ledger matched the truth exactly."""
+        found = list(self.invariant_failures)
+        if self.missed_at_exit or self.false_alarms:
+            found.append(f"missed={self.missed_at_exit} false_alarms={self.false_alarms}")
+        if self.over_units or self.under_units:
+            found.append(f"units over={self.over_units} under={self.under_units}")
+        for sku, row in self.per_sku.items():
+            if row["truth"] != row["open"]:
+                found.append(f"{sku}: truth={row['truth']} in review={row['open']}")
+        if self.late_units:
+            found.append(f"late_units={self.late_units}")
+        bad_audit = {k: v for k, v in self.audit_status.items() if k not in ("ok", "explained")}
+        if bad_audit or self.unexplained_units:
+            found.append(f"audit={bad_audit} unexplained={self.unexplained_units}")
+        for state in ("Pending", "Misplaced"):
+            if self.states.get(state):
+                found.append(f"{self.states[state]} unit(s) left {state}")
+        return found
+
+
+def _blames_another(people: set[str], me: str, info: dict) -> bool:
+    """Does a tied case also list someone else who really left with unpaid units?"""
+    return any(info[other][0] for other in people if other != me)
+
+
+def score(engine: Engine, report: AuditReport) -> Scorecard:
+    card = Scorecard()
+    store = engine.store
+    names = {sku_id: name for name, sku_id in store.sku_id.items()}
+
+    # ---- what the ledger holds at the end of the day
+    with store.connect() as conn:
+        card.states = dict(
+            conn.execute(
+                "SELECT e.state, count(*) FROM ledger_entry e "
+                "JOIN shelf_event s ON s.event_id = e.event_id "
+                "JOIN lane l ON l.lane_id = s.lane_id WHERE l.store_id = %s GROUP BY e.state",
+                (store.store_id,),
+            ).fetchall()
+        )
+        open_by_sku = dict(
+            conn.execute(
+                "SELECT l.sku_id, count(*) FROM ledger_entry e "
+                "JOIN shelf_event s ON s.event_id = e.event_id "
+                "JOIN lane l ON l.lane_id = s.lane_id "
+                "WHERE e.state = 'OpenCase' AND l.store_id = %s GROUP BY l.sku_id",
+                (store.store_id,),
+            ).fetchall()
+        )
+        first_choice: dict = defaultdict(set)
+        for entry_id, track_id in conn.execute(
+            "SELECT e.entry_id, c.track_id FROM ledger_entry e "
+            "JOIN shelf_event s ON s.event_id = e.event_id JOIN lane l ON l.lane_id = s.lane_id "
+            "JOIN entry_candidate c ON c.entry_id = e.entry_id AND c.rank = 1 "
+            "WHERE e.state = 'OpenCase' AND l.store_id = %s",
+            (store.store_id,),
+        ).fetchall():
+            first_choice[entry_id].add(track_id)
+        card.invariant_failures = _invariants(conn, engine, names)
+
+    # ---- what really happened, per group (people sharing one bill count as one)
+    owner = {t: out.visit.key for vid, out in engine.outcomes.items() for t in engine._tracks[vid]}
+    people_of = {e: {owner[t] for t in tracks if t in owner} for e, tracks in first_choice.items()}
+    truth: dict[str, int] = defaultdict(int)
+    info: dict[str, tuple[int, int, tuple]] = {}
+    for key, members in engine.groups.items():
+        held: dict[str, int] = defaultdict(int)
+        for vid in members:
+            for sku, qty in engine.outcomes[vid].held_at_exit.items():
+                held[sku] += qty
+        unpaid = {s: held[s] - engine.paid[key][s] for s in held if held[s] > engine.paid[key][s]}
+        for sku, qty in unpaid.items():
+            truth[sku] += qty
+        entries = tuple(e for vid in members for e in engine.outcomes[vid].review_entry_ids)
+        reviewed = sum(engine.outcomes[vid].review_units for vid in members)
+        info[key] = (sum(unpaid.values()), reviewed, entries)
+
+    for key, (unpaid_units, reviewed, entries) in info.items():
+        card.groups += 1
+        card.unpaid_units += unpaid_units
+        card.reviewed_units += reviewed
+        tied = False
+        if unpaid_units:
+            card.unpaid_groups += 1
+            if reviewed:
+                card.flagged_correctly += 1
+            elif any(key in who and len(who) > 1 for who in people_of.values()):
+                card.tied_covered += (
+                    1  # the case lists this group as one of several equal candidates
+                )
+                tied = True
+            else:
+                card.missed_at_exit += 1
+        elif reviewed:
+            if entries and all(
+                _blames_another(people_of.get(e, set()), key, info) for e in entries
+            ):
+                card.tied_alarms += 1  # the camera could not tell this person from the real taker
+                tied = True
+            else:
+                card.false_alarms += 1
+        else:
+            card.quiet_honest += 1
+        if not tied:
+            card.over_units += max(reviewed - unpaid_units, 0)
+            card.under_units += max(unpaid_units - reviewed, 0)
+
+    for name in store.names:
+        open_units = open_by_sku.get(store.sku_id[name], 0)
+        wanted = truth.get(name, 0)
+        card.per_sku[name] = {
+            "truth": wanted,
+            "open": open_units,
+            "covered": min(wanted, open_units),
+            "false": max(open_units - wanted, 0),
+            "missed": max(wanted - open_units, 0),
+        }
+    card.open_units = sum(open_by_sku.values())
+    card.late_units = max(card.open_units - card.reviewed_units, 0)
+    for line in report.lines:
+        card.audit_status[line.status] = card.audit_status.get(line.status, 0) + 1
+        card.unexplained_units += abs(line.unexplained or 0)
+    return card
+
+
+def _invariants(conn, engine: Engine, names: dict) -> list[str]:
+    """Rules that must hold whatever the sensors did."""
+    store = engine.store
+    trace = engine.trace
+    failures: list[str] = []
+
+    total = conn.execute(
+        "SELECT count(*) FROM ledger_entry e JOIN shelf_event s ON s.event_id = e.event_id "
+        "JOIN lane l ON l.lane_id = s.lane_id WHERE l.store_id = %s",
+        (store.store_id,),
+    ).fetchone()[0]
+    if total != trace.drops_seen:
+        failures.append(f"entries={total} but the camera saw {trace.drops_seen} units leave")
+
+    bills = conn.execute(
+        "SELECT count(*) FROM pos_bill WHERE store_id = %s", (store.store_id,)
+    ).fetchone()[0]
+    if bills != trace.bills_sent:
+        failures.append(f"{bills} bills exist but the simulator sent {trace.bills_sent}")
+
+    billed = {
+        names[sku_id]: int(n)
+        for sku_id, n in conn.execute(
+            "SELECT pl.sku_id, SUM(pl.quantity) FROM pos_line pl "
+            "JOIN pos_bill pb ON pb.bill_id = pl.bill_id WHERE pb.store_id = %s "
+            "GROUP BY pl.sku_id",
+            (store.store_id,),
+        ).fetchall()
+    }
+    if billed != {k: v for k, v in trace.bill_units.items() if v}:
+        failures.append("billed units in the database differ from what was sent")
+
+    for sku_id, n in conn.execute(
+        "SELECT l.sku_id, count(*) FROM ledger_entry e "
+        "JOIN shelf_event s ON s.event_id = e.event_id JOIN lane l ON l.lane_id = s.lane_id "
+        "WHERE e.state = 'Cleared' AND l.store_id = %s GROUP BY l.sku_id",
+        (store.store_id,),
+    ).fetchall():
+        if n > billed.get(names[sku_id], 0):
+            failures.append(f"{names[sku_id]}: {n} units cleared but only billed {billed}")
+
+    bad_dates = conn.execute(
+        "SELECT count(*) FROM ledger_entry e JOIN shelf_event s ON s.event_id = e.event_id "
+        "JOIN lane l ON l.lane_id = s.lane_id WHERE l.store_id = %s AND "
+        "((e.state IN ('Pending', 'Misplaced', 'OpenCase')) <> (e.resolved_at IS NULL))",
+        (store.store_id,),
+    ).fetchone()[0]
+    if bad_dates:
+        failures.append(f"{bad_dates} entries have a finish time that does not match their state")
+
+    cases = conn.execute(
+        "SELECT c.case_id, c.reason FROM case_record c JOIN ledger_entry e "
+        "ON e.entry_id = c.entry_id JOIN shelf_event s ON s.event_id = e.event_id "
+        "JOIN lane l ON l.lane_id = s.lane_id WHERE l.store_id = %s",
+        (store.store_id,),
+    ).fetchall()
+    for case_id, reason in cases:
+        lowered = reason.lower()
+        if "review needed" not in lowered:
+            failures.append(f"case {case_id} is not worded as 'review needed'")
+        if any(word in lowered for word in BANNED_WORDS):
+            failures.append(f"case {case_id} uses accusing words")
+    logged = {
+        row[0]
+        for row in conn.execute(
+            "SELECT object FROM audit_log WHERE action = 'ledger.case.opened'"
+        ).fetchall()
+    }
+    for case_id, _ in cases:
+        if f"case_record:{case_id}" not in logged:
+            failures.append(f"case {case_id} has no audit-log entry")
+
+    columns = {
+        row[0]
+        for row in conn.execute(
+            "SELECT column_name FROM information_schema.columns "
+            "WHERE table_name = 'person_track' AND table_schema = 'public'"
+        ).fetchall()
+    }
+    if columns != TRACK_COLUMNS:
+        failures.append(f"person_track holds more than anonymous data: {sorted(columns)}")
+    return failures
