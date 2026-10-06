@@ -30,6 +30,16 @@ class LedgerSettings:
     clip_seconds_before: int = 30
     clip_seconds_after: int = 30
     evidence_days: int = 30
+    # A rack count that rises can confirm a put-back, but only when it is safe: one person clearly
+    # stood there (`rise_dominance`: every other person's score must be at most this share of
+    # theirs) and no restock explains the rise (`rise_restock_minutes`). Set `rise_confirm` to
+    # False to rely on the camera seeing the put-back alone.
+    rise_confirm: bool = True
+    rise_restock_minutes: int = 15
+    rise_dominance: float = 0.5
+    # The camera and the rack count often report the same put-back. Two reports of one put-back
+    # within this many seconds settle one unit, not two.
+    pair_window_seconds: int = 120
 
     def __post_init__(self) -> None:
         for name in ("max_pending_minutes", "clip_seconds_before", "clip_seconds_after"):
@@ -37,6 +47,12 @@ class LedgerSettings:
                 raise ValueError(f"{name} must be positive")
         if not 1 <= self.evidence_days <= 3650:
             raise ValueError("evidence_days must be between 1 and 3650")
+        if self.pair_window_seconds <= 0:
+            raise ValueError("pair_window_seconds must be positive")
+        if self.rise_restock_minutes <= 0:
+            raise ValueError("rise_restock_minutes must be positive")
+        if not 0 <= self.rise_dominance < 1:
+            raise ValueError("rise_dominance must be at least 0 and below 1")
 
 
 @dataclass(frozen=True)
@@ -71,6 +87,7 @@ class ShelfEventResult:
     rise: int
     entry_ids: tuple[UUID, ...]
     discontinuity: bool  # the event's "before" count did not match the previous "after" count
+    returned_entry_ids: tuple[UUID, ...] = ()  # units a rise safely confirmed as put back
 
 
 @dataclass(frozen=True)
