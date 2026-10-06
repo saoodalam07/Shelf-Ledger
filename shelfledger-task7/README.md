@@ -1,0 +1,379 @@
+# ShelfLedger
+
+Retail system with three modules: trolley auto-billing (M1), wrong-item shelf alerts (M2) and a
+stock ledger that links unbilled shelf removals to a checkout (M3). Requirements live in the SRS
+(`docs/`). Alerts always say "review needed"; nothing ever charges or accuses a customer
+automatically.
+
+**Status: Task 7 (fewer false alarms) done.** On top of the foundation, identity, ledger, case
+service, simulator and the trolley cart service, a put-back the camera did not link to a person
+is now settled safely when the rack count rises (details under "Put-backs" in the ledger section).
+No camera, tracker or AI model yet: they report to these services through the simulator for now.
+
+## Layout
+
+```
+docs/       SRS, threat model, runbooks
+src/shelfledger/identity/   identity service (Python package)
+src/shelfledger/ledger/     ledger service: stock, entries, cases, daily audit
+src/shelfledger/cases/      case service: look at a review case and close it
+src/shelfledger/carts/      cart service: the live bill of a trolley, from camera to payment
+services/   reserved for the runnable service entry points (cart, shelf, ledger) in later tasks
+src/shelfledger/simulator/  fake store, people and sensors, plus the referee
+simulator/  reserved for recorded scenario files
+edge/       camera models (later)
+web/        dashboards
+infra/      db init script, Alembic migrations
+tests/
+```
+
+## Run locally
+
+Requires Docker, Python 3.11 or newer.
+
+```bash
+cp .env.example .env            # then replace every "replace-me" value
+python -m venv .venv && source .venv/bin/activate
+pip install -e ".[dev]"
+
+docker compose up -d --wait     # Postgres 16; creates migration_owner and app_user
+set -a; source .env; set +a     # load credentials into this shell
+
+alembic upgrade head            # apply the schema as migration_owner
+pytest                          # tests re-create the schema from scratch
+ruff check . && ruff format --check .
+pip-audit
+```
+
+Roll back: `alembic downgrade base`. Stop and wipe the database: `docker compose down -v`.
+
+## Without Docker
+
+Point `PGHOST`/`PGPASSWORD` at any Postgres 16 superuser, export the variables in `.env`, and run
+`bash infra/db/init/01-roles.sh` once instead of `docker compose up`. Create the database with
+UTF8 encoding (the default in the `postgres:16` image); with `SQL_ASCII` the Python driver returns
+bytes instead of text and Alembic fails at connect time.
+
+## Database roles
+
+| Role | Used by | Rights |
+| --- | --- | --- |
+| `migration_owner` | `alembic` only | Owns the database and every object |
+| `app_user` | services | Read and write data; no schema changes; `audit_log` is INSERT and SELECT only |
+
+`audit_log` is append-only twice over: `app_user` has no UPDATE, DELETE or TRUNCATE right, and a
+trigger rejects those operations for every role. Never give services the `migration_owner`
+credentials.
+
+## Identity service
+
+Python package `shelfledger.identity` (in `src/`). Services use it like this:
+
+```python
+from shelfledger.identity import IdentityService, Permission, connect_with
+
+identity = IdentityService(connect_with(APP_DATABASE_URL))
+result = identity.login("alice", password, ip=request_ip)  # returns a token and the Actor
+actor = identity.authenticate_session(result.token)  # on every later request
+identity.authorize(actor, Permission.CASE_DECIDE, object="case:42", store_id="s1")
+```
+
+Create the first admin of a store once, from the command line (the password is typed at a hidden
+prompt):
+
+```bash
+set -a; source .env; set +a
+shelfledger-bootstrap-admin --username owner1 --store s1
+```
+
+What is enforced:
+
+| Area | Rule |
+| --- | --- |
+| Passwords | Argon2id, 12 to 128 characters, common and username-based passwords refused |
+| Lockout | 5 wrong passwords lock the account for 15 minutes; parallel guessing cannot beat it |
+| Login errors | Same message for wrong password, unknown user, locked and inactive accounts |
+| Sessions | Random 256-bit token, only its hash is stored; 8 hours maximum, 30 minutes idle |
+| Permissions | Deny by default; exact role table in `roles.py`; staff act only in their own store |
+| Separation of duties | Admin cannot see evidence or decide cases; ML engineer sees no customer data |
+| Audit | Logins, failures, refusals, user changes and device events all go to `audit_log` |
+| Device events | Ed25519 signature over device, time, one-time nonce and payload; replays refused |
+
+Not included yet (planned): two-factor login (MFA), admin password reset with forced change at
+next login, and a separate database role for the identity service so other services cannot read
+password hashes.
+
+## Ledger service
+
+Python package `shelfledger.ledger`. Two places hold stock, and the audit checks them against
+each other.
+
+```
+godown          = received - restocked + pulled back - written off
+shelf expected  = opening + restocked - pulled back - written off - sold
+gap             = shelf expected - shelf counted by the camera
+unexplained     = gap - units still open in the ledger        (should be 0)
+```
+
+Example: 1000 in the godown, 100 moved to the rack, 30 sold gives godown 900, rack 70, total 970.
+
+Every unit that leaves a rack becomes one ledger entry with a short list of the people who might
+have taken it (anonymous tracks, ranked):
+
+| State | Meaning | Becomes this when |
+| --- | --- | --- |
+| Pending | picked, not billed yet | the camera sees the count drop |
+| Cleared | billed | a bill is recorded for one of its candidates |
+| Returned | back on its own rack | a person puts it back, or staff move a misplaced one back |
+| Misplaced | left on the wrong rack, still in the store | it is found on another product's lane |
+| OpenCase | not billed when the person left | the most likely candidate crosses the exit line, or the daily audit finds it unresolved for 4 hours |
+
+Nothing is charged or flagged while a person is shopping. A review case is always worded
+"review needed, this is a check, not a finding". The database refuses impossible state changes
+(for example Cleared back to Pending), and stock movements and audit results can only be added,
+never edited or deleted. Movement time is the server's clock, so history cannot be back-dated.
+Stock is received and written off only by a manager; floor staff and managers restock racks.
+
+Assumptions of this version: counts start from the opening stock of each lane and POS sales are
+recorded from go-live; a bill clears units only when the paying customer's tracks are given
+(otherwise a stranger's bill could clear someone else's unit, and the audit reports a mismatch).
+
+### Put-backs
+
+The camera seeing a person put an item back is the first witness (`record_return`). When it misses
+that, the rack count is a second witness: if the count of a lane rises and Pending units of that
+lane are waiting, `ingest_shelf_event` may mark them Returned, but only when all of this holds, so
+a doubtful rise can leave a review open but can never hide a missing unit:
+
+- no restock was recorded on the lane in the last 15 minutes (a restock explains a rise);
+- exactly one person clearly stood at the rack: no tie for first place, and everyone else scored
+  at most half of their score (`rise_dominance`);
+- that person is the single most likely taker of the units, with no tie, and the units are still
+  Pending (units already in a review case are left for a person);
+- at most as many units return as the count rose, and a put-back that the camera already settled
+  a moment ago (or the other way round, within 2 minutes) is one unit, not two: the second report
+  only marks the first as agreed with.
+
+Every doubtful rise is written to the audit log (`ledger.ambiguous`, with the reason), and every
+settled unit records that the rack count did it. `LedgerSettings(rise_confirm=False)` turns this
+off, so only the camera's own put-back counts. A unit left on the wrong rack is still handled by
+the misplaced flow, and staff still return it.
+
+## Case service
+
+Python package `shelfledger.cases`. When a person leaves with unbilled units the ledger opens a
+**case** ("review needed"). The case now carries what a reviewer needs:
+
+- what was taken, how many, from which rack, and at what time;
+- when the person crossed the exit line;
+- **which camera minutes to watch**: one clip window around every pick-up (the camera over that
+  rack) and one around the exit line, each with a start and an end time. A clip is a reference and
+  a time window; the video itself comes from the camera in a later task. Every clip expires
+  (30 days by default, `LedgerSettings.evidence_days`) and `purge_expired_evidence` removes it;
+- a note when the camera could not tell people apart, and a note that no put-back or
+  wrong-rack record exists for these units. Anonymous tracks are never shown.
+
+```
+Open  -> InReview  -> Closed     paid_after_check   the customer paid
+                   -> Dismissed  false_alarm        nothing was wrong
+                   -> Confirmed  loss_confirmed     the units are really missing
+Open  -> Closed                  a bill for the flagged person closes it by itself
+```
+
+How a case is closed:
+
+- **The person pays at the exit.** The bill clears the flagged units and the case closes by
+  itself. Only units whose most likely taker is the payer are settled, so a stranger's bill can
+  never close someone else's case, and a payer's own flagged units are settled before anything
+  else. A reviewer can also close a case with a named bill; the bill must pay for every open unit
+  and cannot be used twice.
+- **False alarm.** The units count as back on the rack. When the camera count shows them again,
+  the daily audit agrees again.
+- **Loss confirmed.** The units stay as explained losses until a manager writes them off. The
+  case says that units are missing; it never names or accuses a person.
+
+Rules: only `reviewer` and `manager` can see, take and decide cases, and only in their own store;
+strangers cannot tell a missing case from a real one. A case must be taken (`start_review`)
+before it can be decided, two people cannot take or decide it at once, and every decision needs a
+written reason of 3 to 500 characters. The database refuses impossible changes (a closed case
+never changes again) and the audit log records who viewed the case, who looked at the evidence,
+who decided and why.
+
+## Cart service
+
+Python package `shelfledger.carts`. Every trolley has a number. A cart follows that trolley:
+
+```
+Open (camera builds the bill) -> Finalised (cashier generated it) -> Paid -> Closed
+Open -> Manual (cashier scans everything, camera reports are ignored; cannot go back)
+Finalised -> Open / Manual   the cashier reopens it, with a reason, before payment
+Open / Manual / Finalised -> Closed   a cancellation, with a reason
+```
+
+```python
+from shelfledger.carts import CartService
+
+carts = CartService(connect_with(APP_DATABASE_URL), identity, ledger)
+cart = carts.open_cart(cashier, "s1", trolley_no=4)
+carts.link_track(cart, track_id)  # the camera ties a person to the trolley
+carts.camera_add(cart, sku_id, 2, confidence=0.93)  # the trolley camera saw 2 units go in
+carts.camera_remove(cart, sku_id, 1)  # and 1 come out
+view = carts.get_cart(cashier, cart)  # lines, total, what waits for the cashier
+bill = carts.generate_bill(cashier, cart)  # refused while a line still waits
+payment = carts.record_payment(cashier, cart, "counter-1")
+carts.close_cart(cashier, cart)  # the trolley is free again
+```
+
+**Nobody is charged for something a person has not looked at.** The camera names each line with
+a confidence. `High` (0.85 and up, adjustable in `CartSettings`) counts by itself. `Medium` and
+`Low` wait for the cashier to confirm or fix them. Below 0.30, or when the camera cannot name the
+product, the line is `Unknown`: the camera's guess is shown as a hint and the cashier picks the
+product. The bill cannot be generated until every such line is dealt with.
+
+**A second witness protects the customer.** When people are tied to the trolley, the cart is
+compared with what the rack cameras say those people took. If the cart holds more units of a
+product than the racks saw taken, those lines also wait for the cashier ("the rack cameras saw
+fewer units taken than the cart holds"). The reverse (the racks saw more than the cart holds) is
+only a hint, because the exit line already covers it. When the camera could not tell two people
+apart, a unit counts only as a share for each, rounded down, so a tie makes this check more
+cautious, never more generous.
+
+**The cashier can fix the bill but cannot hide a pick.** Lowering a quantity or removing a line
+needs a written reason (3 to 200 characters) and is audited. The units stay in the ledger, so the
+exit line still alerts if the person walks out with them. Cancelling a cart changes nothing there
+either.
+
+**Paying is one step that cannot half-happen.** The bill record, the cart turning `Paid` and the
+ledger clearing the customer's units run in one transaction (`record_pos_bill_in`), and the cart
+is locked while it happens, so two cashiers paying at once make exactly one bill. Prices are
+frozen when the bill is generated. A generated bill is frozen by the database itself, whoever
+asks: its lines cannot be added, changed or deleted until a cashier reopens it. Payment details
+(card, cash) stay in the POS; nothing about them is stored here.
+
+Smaller rules: a camera report on a manual, generated, paid or closed cart is answered with
+`accepted=False` instead of an error. A change the camera sees after the bill was generated is
+counted and shown to the cashier ("reopen and check the trolley"). A camera put-back of something
+that was never in the cart is audited and leaves the cart as it is. A person can be tied to only
+one unpaid cart at a time. Only `cashier` can edit carts, `manager` can look, other roles cannot,
+and everyone only in their own store. Views show how many people are tied to a trolley, never
+who. Every change is in the audit log.
+
+## Simulator
+
+Python package `shelfledger.simulator`. It plays a shopping day against the real ledger and the
+real database (through the `app_user` role only). The engine knows what people really do; the
+ledger is told only what a camera and tracker would report, with adjustable mistakes. A referee
+then compares the ledger with the truth.
+
+```bash
+shelfledger-simulate scenarios                          # the shopping stories
+shelfledger-simulate run --noise realistic --days 5     # perfect | realistic | harsh
+shelfledger-simulate sweep camera_miss 0,0.1,0.2        # vary one sensor setting
+shelfledger-simulate run --desk                          # a reviewer checks every flagged person
+shelfledger-simulate run --carts                         # bills come from trolley carts
+```
+
+It needs `APP_DATABASE_URL` and a migrated database, like the tests. Every run uses a brand-new
+store ID, so runs never disturb each other. The same seed repeats a day exactly, and plans use a
+separate random stream from the noise, so one plan can be replayed under different noise.
+
+**Stories** (12): honest basket, browsing first, window shopper (puts it back), changed mind,
+walk-out, one hidden unit, wrong-rack misplacement, an honest customer next to a taker, a crowd at
+one rack, two people taking in the same second, a family with one trolley and one bill, and a
+family bill that misses a unit.
+
+**Sensor mistakes** you can set: tracker confusion and dropout, camera misses and miscounts,
+lost tracks (a person gets a new anonymous track), put-backs and misplaced units not recognised,
+staff who do not find a misplaced unit.
+
+**The security desk** (`--desk`): every flagged person is stopped and checked at the exit. If
+they really carry unpaid units they pay (70% of the time, otherwise the loss is confirmed); if
+nothing is found the case is dismissed as a false alarm. When the camera saw a tie the case is
+left with a person instead of being dismissed by a guess. With realistic sensors a 3-day run
+(222 shopper groups) closed 23 cases as paid, 7 as false alarms and 13 as losses, left 16 tie
+cases for a person to look at, and had no safety failures.
+
+**Trolley carts** (`--carts`): the bill now comes from the cart. The trolley camera reports what
+is in the trolley with mistakes (a unit missed, the wrong product named, sometimes very sure; an
+item it cannot name; a count one too high), a simulated cashier deals with flagged lines (a
+careful one looks at the trolley, a careless one taps through), and what is billed is whatever the
+cart ended up holding. The referee compares every bill with what was really in the trolley and
+checks that every paid cart equals its bill, no billed line was left unchecked, and every cart
+was closed. Measured (5 days, about 250 bills each):
+
+| Sensors | Exact bills | Units overcharged | Units left off the bill | Lines the cashier checked |
+| --- | --- | --- | --- | --- |
+| perfect | 100% | 0 | 0 | 1 (a tie made the rack check cautious) |
+| realistic | 92% | 5 | 23 | 89 (3 blind taps) |
+| realistic, careful cashier | 92% | 1 | 19 | 89 |
+| harsh | 88% | 6 | 44 | 249 (22 blind taps) |
+| harsh, careful cashier | 94% | 0 | 15 | 247 |
+
+"Overcharged" means billed for more units of a product than the customer really held and had not
+paid for. A careful cashier makes it nearly vanish (1 unit in the realistic run, 0 in the harsh
+one); what is left comes from blind taps and, once, from two mistakes at once: the camera counted
+one too many and the tracker had wrongly credited a neighbour's pick to the customer, so the rack
+check agreed. In a separate 16-day run with a sound tracker, a camera that is wrong a lot (wrong
+product 20%, count one too high 30%, unnamed 10%, missed 10%) and a careful cashier, 660 bills
+had 0 units overcharged and no safety failure. Units left off the bill are not lost: the exit line flags
+them.
+
+**Two kinds of checks.** Safety rules must hold under any noise, so a failure is a bug: every
+unit the camera saw leave has exactly one entry; nothing is cleared that was not billed; the
+ledger creates no bills of its own; every case says "review needed" with no accusing words and has
+an audit-log entry; `person_track` holds nothing but anonymous data. Quality scores (recall,
+precision, false-alarm rate) depend on the sensors and show how the whole system degrades. With
+perfect sensors the ledger must match the truth exactly, for every story and for mixed days;
+that is a test.
+
+Units of one product are interchangeable, so the referee judges per person (or per trolley group)
+and per product. When two people take in the same second the camera cannot tell them apart; the
+case then lists both and is counted as a tie, not as a miss and not as a false alarm.
+
+**What the simulator found** (it led to two fixes in the ledger, both covered by tests):
+
+- A bill used to clear the oldest unit that listed the payer, even if the camera was far more sure
+  a stranger took it. Now it clears the unit the payer most likely took first.
+- When the camera cannot separate two people, a unit used to be reviewed when the first of them
+  left. Now it waits until all of them have left, so a person who is still in the shop and about
+  to pay is not flagged.
+
+**Measured weak spots** (4 days of 60 shopping stories, one setting changed at a time, the rest
+perfect; run `sweep` to reproduce):
+
+| Setting | Recall | Precision | Meaning |
+| --- | --- | --- | --- |
+| tracker confusion at its worst | 88% | 83% | wrong person sometimes flagged |
+| real taker missing from the list, 15% | 97% | 96% | small effect |
+| camera misses 15% of changes | 98% | 55% | a missed pick later shows up as a drop nobody explains |
+| camera miscounts by one, 5% | 98% | 68% | a phantom drop opens a review |
+| put-back not recognised, 50% | 100% | 69% | person is reviewed for something they put back |
+| wrong-rack unit not recognised, 50% | 100% | 89% | the unit is reviewed instead of returned |
+| tracks lost, 15% | 90% | 100% | the sweep finds those units hours later, about 11 per 4 days |
+
+Under the `realistic` preset (5 days, 358 shopper groups, 72 with unpaid units) recall is about
+96% and precision about 69%; under `harsh` recall is about 83% and precision 49%. There were no
+safety failures in any run. Known limit that these numbers point to: a unit paid for before the
+camera saw it leave can still open a late review.
+
+**Rack count as a second witness for put-backs** (12 days, 881 shopper groups, trolley carts and
+the security desk on, same seeds both times; `--camera-only` turns the rack-count help off):
+
+| Noise | Put-backs counted | Recall | Precision | False alarm rate | Safety failures |
+| --- | --- | --- | --- | --- | --- |
+| realistic | camera only | 94.3% | 80.8% | 6.9% | 0 |
+| realistic | camera, then rack count | 94.8% | 84.7% | 5.3% | 0 |
+| harsh | camera only | 86.0% | 68.4% | 15.6% | 0 |
+| harsh | camera, then rack count | 86.0% | 72.0% | 13.1% | 0 |
+
+No real taker was lost to it (harsh recall is unchanged at 86.0%). In a check of 3 realistic days,
+every put-back settled by a rack count went to the person who really put the item back. Cases where several people stood close, or a restock happened, stay open
+for a person, as designed. What remains is mostly the camera missing a pick, the tracker losing a
+person, or two people tied.
+
+## Rules
+
+- No secrets in code. `.env` is git-ignored; CI scans every push with gitleaks.
+- No card numbers and no biometric data in any table; tests assert it.
+- `person_track` is anonymous: a random ID per visit, nothing that identifies a person.
+- Small commits, one task at a time, tests green before the next task.
