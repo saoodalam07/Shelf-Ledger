@@ -144,6 +144,7 @@ def test_downgrade_to_0001_and_back(alembic_cfg, owner_url):
             "stock_movement",
             "stock_audit",
             "cart_track",
+            "shelf_alert",
         }
         assert not {"failed_attempts", "locked_until"} & _cols(conn, "user_account")
         assert "public_key" not in _cols(conn, "device_registry")

@@ -115,6 +115,11 @@ def move_entries(
     return moved
 
 
+_RISE_REF = "rack count rose"
+_CAMERA_REF = "camera saw it put back"
+_PAIRED = " (the other witness agreed)"
+
+
 class LedgerService:
     def __init__(
         self,
@@ -572,13 +577,88 @@ class LedgerService:
                         "VALUES (%s, %s, %s, %s, %s)",
                         (entry_id, candidate.track_id, rank, candidate.score, candidate.reason),
                     )
+            rise = max(count_after - count_before, 0)
+            returned: list[UUID] = []
+            if rise and self._s.rise_confirm:
+                returned = self._confirm_by_rise(conn, lane_id, event_id, rise, ranked, ts)
             return ShelfEventResult(
                 event_id=event_id,
                 drop=drop,
-                rise=max(count_after - count_before, 0),
+                rise=rise,
                 entry_ids=tuple(entry_ids),
                 discontinuity=discontinuity,
+                returned_entry_ids=tuple(returned),
             )
+
+    def _confirm_by_rise(
+        self,
+        conn: psycopg.Connection,
+        lane_id: UUID,
+        event_id: UUID,
+        rise: int,
+        ranked: Sequence[tuple[Candidate, int]],
+        ts: datetime,
+    ) -> list[UUID]:
+        """A rack count that rises is a second witness for a put-back. It never decides alone.
+
+        The units go back only when all of this holds: nobody restocked the lane just before (a
+        restock explains a rise); exactly one person clearly stood at the rack (no tie, and
+        everyone else far less likely); and they hold Pending units of this lane that are
+        theirs alone (most likely taker, no tie). Anything else stays as it is, so a doubtful
+        rise can only leave a review open, never hide a missing unit."""
+
+        def doubt(why: str) -> list[UUID]:
+            audit.record(
+                conn,
+                action="ledger.ambiguous",
+                object=f"shelf_event:{event_id}",
+                reason=f"rack count rose by {rise}: {why}",
+            )
+            return []
+
+        pending = conn.execute(
+            "SELECT 1 FROM ledger_entry e JOIN shelf_event s ON s.event_id = e.event_id "
+            "WHERE e.state = 'Pending' AND s.lane_id = %s LIMIT 1",
+            (lane_id,),
+        ).fetchone()
+        if not pending:
+            return []  # nothing is waiting on this lane: a restock or a recount, nothing to settle
+        window = timedelta(minutes=self._s.rise_restock_minutes)
+        restocked = conn.execute(
+            "SELECT 1 FROM stock_movement WHERE lane_id = %s AND kind = 'restock' "
+            "AND occurred_at >= %s LIMIT 1",
+            (lane_id, ts - window),
+        ).fetchone()
+        if restocked:
+            return doubt("a restock explains it")
+        top = [c for c, rank in ranked if rank == 1]
+        if len(top) != 1:
+            return doubt("nobody clearly stood at the rack" if not top else "several people tied")
+        person = top[0]
+        if any(c.score > person.score * self._s.rise_dominance for c, rank in ranked if rank > 1):
+            return doubt("someone else stood nearly as close")
+        # The camera may already have returned this very put-back: that unit is not returned twice.
+        agreed = self._pair_recent_returns(conn, lane_id, person.track_id, rise, _CAMERA_REF)
+        rise -= len(agreed)
+        if rise <= 0:
+            return []
+        rows = conn.execute(
+            "SELECT e.entry_id FROM ledger_entry e JOIN shelf_event s ON s.event_id = e.event_id "
+            "WHERE e.state = 'Pending' AND s.lane_id = %s AND "
+            "(SELECT array_agg(c.track_id) FROM entry_candidate c "
+            " WHERE c.entry_id = e.entry_id AND c.rank = 1) = ARRAY[%s::uuid] "
+            "ORDER BY s.ts, s.seq, e.unit_no LIMIT %s FOR UPDATE OF e SKIP LOCKED",
+            (lane_id, person.track_id, rise),
+        ).fetchall()
+        return self._move(
+            conn,
+            [row[0] for row in rows],
+            S.RETURNED,
+            from_states=[S.PENDING],
+            ref=f"{_RISE_REF}, one person at the rack (event {event_id})",
+            now=self._clock(),
+            ip=None,
+        )
 
     @staticmethod
     def _rank(candidates: Sequence[Candidate]) -> list[tuple[Candidate, int]]:
@@ -765,6 +845,35 @@ class LedgerService:
             attributed=bool(track_ids),
         )
 
+    def _pair_recent_returns(
+        self,
+        conn: psycopg.Connection,
+        lane_id: UUID,
+        track_id: UUID,
+        quantity: int,
+        ref_prefix: str,
+    ) -> list[UUID]:
+        """Units the other witness returned a moment ago for this same person and lane. They are
+        marked as agreed with, so one put-back settles one unit however many reports it causes."""
+        since = self._clock() - timedelta(seconds=self._s.pair_window_seconds)
+        rows = conn.execute(
+            "SELECT e.entry_id FROM ledger_entry e JOIN shelf_event s ON s.event_id = e.event_id "
+            "WHERE e.state = 'Returned' AND s.lane_id = %s AND e.resolved_at >= %s "
+            "AND e.resolution_ref LIKE %s AND e.resolution_ref NOT LIKE %s "
+            "AND (SELECT array_agg(c.track_id) FROM entry_candidate c "
+            "     WHERE c.entry_id = e.entry_id AND c.rank = 1) = ARRAY[%s::uuid] "
+            "ORDER BY e.resolved_at, e.entry_id LIMIT %s FOR UPDATE OF e SKIP LOCKED",
+            (lane_id, since, ref_prefix + "%", "%" + _PAIRED, track_id, quantity),
+        ).fetchall()
+        ids = [row[0] for row in rows]
+        if ids:
+            conn.execute(
+                "UPDATE ledger_entry SET resolution_ref = resolution_ref || %s "
+                "WHERE entry_id = ANY(%s)",
+                (_PAIRED, ids),
+            )
+        return ids
+
     @staticmethod
     def units_held_by(
         conn: psycopg.Connection, store_id: str, track_ids: Sequence[UUID]
@@ -808,8 +917,16 @@ class LedgerService:
         with self._connect() as conn:
             store_id, sku_id, _ = self._lane(conn, lane_id)
             states = [S.PENDING, S.MISPLACED] if track_id else [S.MISPLACED]
-            ids = self._lane_entries(conn, lane_id, qty, track_id, states)
-            return self._move(conn, ids, S.RETURNED, from_states=states, ref=ref, now=now, ip=ip)
+            agreed: list[UUID] = []
+            if track_id:
+                if ref == "returned to rack":
+                    ref = _CAMERA_REF
+                # the rack count may already have settled this very put-back
+                agreed = self._pair_recent_returns(conn, lane_id, track_id, qty, _RISE_REF)
+                qty -= len(agreed)
+            ids = self._lane_entries(conn, lane_id, qty, track_id, states) if qty else []
+            moved = self._move(conn, ids, S.RETURNED, from_states=states, ref=ref, now=now, ip=ip)
+            return agreed + moved
 
     @staticmethod
     def _lane_entries(
@@ -898,6 +1015,42 @@ class LedgerService:
                 misplaced_lane_id=found_lane_id,
                 ip=ip,
             )
+
+    def return_misplaced_in(
+        self,
+        conn: psycopg.Connection,
+        store_id: str,
+        sku_id: UUID,
+        found_lane_id: UUID,
+        quantity: int,
+        *,
+        ref: str,
+        user_id: UUID | None = None,
+        ip: str | None = None,
+    ) -> list[UUID]:
+        """Staff moved units of a product from the wrong lane back to its own. Misplaced units of
+        that product that were left on that lane (oldest first) become Returned, in a transaction
+        the caller owns so the alert and the ledger change together. Returns what changed; it can
+        be fewer than asked when the ledger never knew about some of the units."""
+        qty = _quantity(quantity)
+        rows = conn.execute(
+            "SELECT e.entry_id FROM ledger_entry e JOIN shelf_event s ON s.event_id = e.event_id "
+            "JOIN lane l ON l.lane_id = s.lane_id "
+            "WHERE e.state = 'Misplaced' AND e.misplaced_lane_id = %s AND l.sku_id = %s "
+            "AND l.store_id = %s ORDER BY s.ts, s.seq, e.unit_no LIMIT %s "
+            "FOR UPDATE OF e SKIP LOCKED",
+            (found_lane_id, sku_id, store_id, qty),
+        ).fetchall()
+        return move_entries(
+            conn,
+            [row[0] for row in rows],
+            S.RETURNED,
+            from_states=[S.MISPLACED],
+            ref=ref,
+            now=self._clock(),
+            user_id=user_id,
+            ip=ip,
+        )
 
     # -------------------------------------------------------- cases and the exit
 

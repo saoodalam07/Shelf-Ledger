@@ -9,6 +9,8 @@ Separation of duties:
 - ml_engineer sees model metrics only. No customer-related data.
 - cashier and floor_staff cannot see or decide cases.
 - floor_staff puts stock on racks; only the manager receives stock or writes it off.
+- floor_staff moves a misplaced product back and says when it cannot be found; only the manager
+  closes a shelf alert without the product being moved.
 """
 
 from enum import StrEnum
@@ -31,6 +33,7 @@ class Permission(StrEnum):
     BILL_GENERATE = "bill.generate"
     SHELF_ALERT_VIEW = "shelf_alert.view"
     SHELF_ALERT_RESOLVE = "shelf_alert.resolve"
+    SHELF_ALERT_CLOSE = "shelf_alert.close"
     EXIT_ALERT_VIEW = "exit_alert.view"
     LEDGER_VIEW = "ledger.view"
     CASE_VIEW = "case.view"
@@ -60,6 +63,7 @@ ROLE_PERMISSIONS = MappingProxyType(
             {
                 _P.CART_VIEW,
                 _P.SHELF_ALERT_VIEW,
+                _P.SHELF_ALERT_CLOSE,
                 _P.EXIT_ALERT_VIEW,
                 _P.LEDGER_VIEW,
                 _P.CASE_VIEW,

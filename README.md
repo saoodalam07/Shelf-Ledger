@@ -5,11 +5,11 @@ stock ledger that links unbilled shelf removals to a checkout (M3). Requirements
 (`docs/`). Alerts always say "review needed"; nothing ever charges or accuses a customer
 automatically.
 
-**Status: Task 6 (cart service) done.** On top of the foundation, identity, ledger, case service
-and simulator there is now the live bill of a numbered trolley: the trolley camera adds and
-removes lines, the cashier confirms or fixes the ones the camera is unsure of, generates the bill,
-and takes payment, which also clears what the racks saw that customer take. No camera, tracker or
-AI model yet: they report to these services through the simulator for now.
+**Status: Task 8 (wrong-rack alerts, M2) done.** On top of the foundation, identity, ledger, case
+service, simulator, trolley cart service and safer put-back handling, a product found on the wrong
+rack now opens a shelf alert for floor staff: what to move and where. Staff move it back, say they
+cannot find it, or the manager closes it. No camera, tracker or AI model yet: they report to these
+services through the simulator for now.
 
 ## Layout
 
@@ -19,6 +19,7 @@ src/shelfledger/identity/   identity service (Python package)
 src/shelfledger/ledger/     ledger service: stock, entries, cases, daily audit
 src/shelfledger/cases/      case service: look at a review case and close it
 src/shelfledger/carts/      cart service: the live bill of a trolley, from camera to payment
+src/shelfledger/alerts/     shelf alert service: a product on the wrong rack, and who moves it back
 services/   reserved for the runnable service entry points (cart, shelf, ledger) in later tasks
 src/shelfledger/simulator/  fake store, people and sensors, plus the referee
 simulator/  reserved for recorded scenario files
@@ -139,6 +140,27 @@ Assumptions of this version: counts start from the opening stock of each lane an
 recorded from go-live; a bill clears units only when the paying customer's tracks are given
 (otherwise a stranger's bill could clear someone else's unit, and the audit reports a mismatch).
 
+### Put-backs
+
+The camera seeing a person put an item back is the first witness (`record_return`). When it misses
+that, the rack count is a second witness: if the count of a lane rises and Pending units of that
+lane are waiting, `ingest_shelf_event` may mark them Returned, but only when all of this holds, so
+a doubtful rise can leave a review open but can never hide a missing unit:
+
+- no restock was recorded on the lane in the last 15 minutes (a restock explains a rise);
+- exactly one person clearly stood at the rack: no tie for first place, and everyone else scored
+  at most half of their score (`rise_dominance`);
+- that person is the single most likely taker of the units, with no tie, and the units are still
+  Pending (units already in a review case are left for a person);
+- at most as many units return as the count rose, and a put-back that the camera already settled
+  a moment ago (or the other way round, within 2 minutes) is one unit, not two: the second report
+  only marks the first as agreed with.
+
+Every doubtful rise is written to the audit log (`ledger.ambiguous`, with the reason), and every
+settled unit records that the rack count did it. `LedgerSettings(rise_confirm=False)` turns this
+off, so only the camera's own put-back counts. A unit left on the wrong rack is still handled by
+the misplaced flow, and staff still return it.
+
 ## Case service
 
 Python package `shelfledger.cases`. When a person leaves with unbilled units the ledger opens a
@@ -238,6 +260,45 @@ one unpaid cart at a time. Only `cashier` can edit carts, `manager` can look, ot
 and everyone only in their own store. Views show how many people are tied to a trolley, never
 who. Every change is in the audit log.
 
+## Shelf alerts (M2)
+
+Python package `shelfledger.alerts`. When the camera sees a product on a rack that holds something
+else, floor staff get a task: "1 x Dairy Milk found on rack R3. Please put it back on R2." It is
+a task, never a finding about a person. The alert table has no track, no name and no clip, and a
+test checks that.
+
+```
+Open -> Fixed        staff moved it back (or the camera saw it gone)
+Open -> Escalated    staff could not find it, or nobody dealt with it in 30 minutes
+Escalated -> Fixed   it turned up and was moved back
+Open / Escalated -> Closed   a manager closed it with a written reason
+```
+
+| Who | What they can do |
+| --- | --- |
+| camera side (trusted gateway) | `report_sighting` (what is on that rack right now), `camera_saw_gone`, `escalate_stale` |
+| floor staff | list and read alerts, `mark_moved_back` (all or some units), `cannot_find` (needs a note) |
+| manager | read alerts, `close_alert` (needs a written reason; staff cannot) |
+| cashier, reviewer, admin, ML engineer | nothing: every call is refused and audited |
+
+How it keeps the ledger honest:
+
+- Seeing the same item again updates its alert; two cameras reporting at once make one alert (the
+  database allows only one live alert per product and rack).
+- If the tracker also names who left the item, that person's missing units turn from "missing"
+  into "misplaced", so they cause no review at the exit. If nobody is named, the ledger is not
+  touched: a wrong sighting can never hide someone else's missing unit.
+- Units go back to Returned only when a person moves them (`mark_moved_back`), in the same
+  transaction as the alert, and only units left on that rack. If the camera merely sees the item
+  gone, the alert closes but the ledger stays as it is: a customer may have picked it up, so a
+  unit still unaccounted for must reach the exit line or the daily sweep.
+- A manager closing an alert does not touch the ledger either.
+- Every change is written to the audit log; the database refuses impossible state changes and
+  never lets a finished alert change.
+
+Delivery to staff (a screen or a push message) comes with the dashboard task; for now alerts are
+read with `list_alerts`.
+
 ## Simulator
 
 Python package `shelfledger.simulator`. It plays a shopping day against the real ledger and the
@@ -251,6 +312,7 @@ shelfledger-simulate run --noise realistic --days 5     # perfect | realistic | 
 shelfledger-simulate sweep camera_miss 0,0.1,0.2        # vary one sensor setting
 shelfledger-simulate run --desk                          # a reviewer checks every flagged person
 shelfledger-simulate run --carts                         # bills come from trolley carts
+shelfledger-simulate run --alerts                        # wrong-rack items open shelf alerts
 ```
 
 It needs `APP_DATABASE_URL` and a migrated database, like the tests. Every run uses a brand-new
@@ -265,6 +327,23 @@ family bill that misses a unit.
 **Sensor mistakes** you can set: tracker confusion and dropout, camera misses and miscounts,
 lost tracks (a person gets a new anonymous track), put-backs and misplaced units not recognised,
 staff who do not find a misplaced unit.
+
+**Shelf alerts** (`--alerts`): a wrong-rack item the camera recognises opens an alert. Floor staff
+work through the open alerts on their round (every 30 minutes) and carry the item back if they find
+it; an alert nobody touched in 30 minutes goes to the manager. The camera can also report an item
+that is not there (`phantom_sighting`): staff say "not there" and the manager closes it. At closing
+time staff clear everything that is really there. The referee checks that no alert is left live,
+that no alert uses an accusing word, that every unit the ledger calls "moved back by staff" was
+really carried back, and that every alert is in the audit log.
+
+| Noise (12 days, 881 shopper groups, carts and desk on) | Wrong-rack items alerted | Moved back by staff | Went to manager | Manager closed | Wrong reports | Average time to fix | Left live | Safety failures |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| realistic | 24 | 24 | 0 | 0 | 0 | 14.6 min | 0 | 0 |
+| harsh | 22 | 23 | 15 | 11 | 12 | 24.2 min | 0 | 0 |
+
+The time to fix is mostly the 30-minute round of the simulated staff; with alerts pushed to a
+screen it will be shorter. In a paired check of 6 days (same seeds, with and without alerts) the
+ledger numbers stayed within noise: units found late by the sweep 12 vs 11, false alarms 19 vs 15.
 
 **The security desk** (`--desk`): every flagged person is stopped and checked at the exit. If
 they really carry unpaid units they pay (70% of the time, otherwise the loss is confirmed); if
@@ -333,9 +412,23 @@ perfect; run `sweep` to reproduce):
 
 Under the `realistic` preset (5 days, 358 shopper groups, 72 with unpaid units) recall is about
 96% and precision about 69%; under `harsh` recall is about 83% and precision 49%. There were no
-safety failures in any run. Known limits that these numbers point to: a rise on a rack is not yet
-treated as evidence of a put-back, and a unit paid for before the camera saw it leave can still
-open a late review.
+safety failures in any run. Known limit that these numbers point to: a unit paid for before the
+camera saw it leave can still open a late review.
+
+**Rack count as a second witness for put-backs** (12 days, 881 shopper groups, trolley carts and
+the security desk on, same seeds both times; `--camera-only` turns the rack-count help off):
+
+| Noise | Put-backs counted | Recall | Precision | False alarm rate | Safety failures |
+| --- | --- | --- | --- | --- | --- |
+| realistic | camera only | 94.3% | 80.8% | 6.9% | 0 |
+| realistic | camera, then rack count | 94.8% | 84.7% | 5.3% | 0 |
+| harsh | camera only | 86.0% | 68.4% | 15.6% | 0 |
+| harsh | camera, then rack count | 86.0% | 72.0% | 13.1% | 0 |
+
+No real taker was lost to it (harsh recall is unchanged at 86.0%). In a check of 3 realistic days,
+every put-back settled by a rack count went to the person who really put the item back. Cases where several people stood close, or a restock happened, stay open
+for a person, as designed. What remains is mostly the camera missing a pick, the tracker losing a
+person, or two people tied.
 
 ## Rules
 

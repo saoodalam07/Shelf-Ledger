@@ -15,10 +15,11 @@ from collections import defaultdict
 from dataclasses import dataclass, field
 from uuid import UUID
 
+from shelfledger.alerts import AlertState, ShelfAlertService
 from shelfledger.carts import CartConflict, CartService, EmptyCart, NeedsCheck
 from shelfledger.cases import CaseService, CaseState, Outcome
 from shelfledger.identity import IdentityService, connect_with
-from shelfledger.ledger import Candidate, LedgerService
+from shelfledger.ledger import Candidate, LedgerService, LedgerSettings
 from shelfledger.simulator.clock import SimClock
 from shelfledger.simulator.model import (
     CATALOG,
@@ -63,6 +64,15 @@ class RunTrace:
     cashier_checks: int = 0  # flagged lines a cashier had to look at
     cashier_blind: int = 0  # flagged lines the cashier tapped without really looking
     carts_not_billed: int = 0  # carts that ended with nothing to bill
+    # shelf alerts (only when the engine runs with alerts)
+    alerts_opened: int = 0
+    alerts_fixed: int = 0  # staff moved the item back
+    alerts_escalated: int = 0  # went to the manager (not found, or not dealt with in time)
+    alerts_closed: int = 0  # the manager closed it
+    phantoms: int = 0  # camera reports of misplaced items that were never there
+    fix_seconds: list[float] = field(default_factory=list)  # first sighting to the item moved back
+    alerts_left: int = 0  # still live after closing time
+    units_moved: int = 0  # units staff really carried back to their own rack
     log: list[str] = field(default_factory=list)
 
 
@@ -112,7 +122,10 @@ class Engine:
         desk: bool = False,
         pay_when_stopped: float = 0.7,
         carts: bool = False,
+        rise_confirm: bool = True,
+        alerts: bool = False,
     ) -> None:
+        self.use_alerts = alerts
         self.desk = desk
         self.use_carts = carts
         self._trolley = 0
@@ -125,7 +138,12 @@ class Engine:
         self.staff_round = staff_round
         self.clock = SimClock()
         identity = IdentityService(connect_with(app_url), clock=self.clock)
-        self.ledger = LedgerService(connect_with(app_url), identity, clock=self.clock)
+        self.ledger = LedgerService(
+            connect_with(app_url),
+            identity,
+            clock=self.clock,
+            settings=LedgerSettings(rise_confirm=rise_confirm),
+        )
         self.paid_after_stop: dict[str, dict[str, int]] = defaultdict(lambda: defaultdict(int))
         if desk:
             self.cases = CaseService(connect_with(app_url), identity, clock=self.clock)
@@ -135,6 +153,14 @@ class Engine:
                 connect_with(app_url), identity, self.ledger, clock=self.clock
             )
             self.cashier = self._hire(identity, "cashier")
+        if alerts:
+            self.alertsvc = ShelfAlertService(
+                connect_with(app_url), identity, self.ledger, clock=self.clock
+            )
+            self.floor = self._hire(identity, "floor_staff")
+            self.boss = self._hire(identity, "manager")
+            self._rack_name = {f"R{i + 1}": name for i, name in enumerate(store.names)}
+            self._alert_born: dict[UUID, float] = {}
         self.trace = RunTrace()
         self.outcomes: dict[str, VisitOutcome] = {}
         self.groups: dict[str, list[str]] = defaultdict(list)
@@ -248,6 +274,8 @@ class Engine:
                     ),
                 )
             self.trace.log.append(f"{at:8.1f} {visit.visit_id} puts back {qty} x {step.sku}")
+            if self.use_alerts and self.rng.random() < self.noise.phantom_sighting:
+                self._push(at + delay, _FOLLOW_UP, lambda: self._phantom(step.sku))
         else:
             key = (step.wrong_lane, step.sku)
             self._misplaced_real[key] += qty
@@ -258,8 +286,28 @@ class Engine:
                 f"{at:8.1f} {visit.visit_id} leaves {qty} x {step.sku} on {step.wrong_lane} rack"
             )
 
+    def _phantom(self, sku: str) -> None:
+        """The camera claims a unit of `sku` lies on another rack. Nothing is there."""
+        wrong = self.rng.choice([n for n in self.store.names if n != sku])
+        if self._misplaced_real[(wrong, sku)] > 0:
+            return  # a real unit is there: the report would simply be true
+        self.alertsvc.report_sighting(self.store.lane_id[wrong], self.store.sku_id[sku], 1)
+        self.trace.phantoms += 1
+        self.trace.log.append(f"{self._now():8.1f} camera wrongly sees {sku} on {wrong} rack")
+
     def _flag_misplaced(self, key: tuple[str, str], qty: int, track: UUID) -> None:
         wrong, sku = key
+        if self.use_alerts:
+            seen = self._misplaced_real[key]  # what is on that rack right now
+            if seen <= 0:
+                return
+            result = self.alertsvc.report_sighting(
+                self.store.lane_id[wrong], self.store.sku_id[sku], seen, track_id=track
+            )
+            if result.is_new:
+                self.trace.alerts_opened += 1
+                self._alert_born[result.alert_id] = self._now()
+            return
         moved = self.ledger.record_misplaced(
             self.store.store_id,
             self.store.sku_id[sku],
@@ -596,11 +644,43 @@ class Engine:
 
     def _staff(self, at: float) -> None:
         """A staff round: units the ledger flagged as misplaced go back to their own rack."""
+        if self.use_alerts:
+            self._staff_alerts(careful=False)
+            return
         for key in list(self._misplaced_known):
             found = self._misplaced_known[key]
             if found <= 0 or self.rng.random() >= self.noise.staff_find:
                 continue
             self._return_misplaced(key, found)
+
+    def _staff_alerts(self, *, careful: bool) -> None:
+        """Floor staff work through the open alerts. `careful` (closing time) means they find
+        everything that is really there."""
+        svc, sid = self.alertsvc, self.store.store_id
+        self.trace.alerts_escalated += svc.escalate_stale(sid)
+        for alert in svc.list_alerts(self.floor, sid):
+            key = (self._rack_name[alert.found_rack], alert.product)
+            real = self._misplaced_real.get(key, 0)
+            if real <= 0:  # nothing there (a wrong report, or already moved)
+                if alert.state is AlertState.OPEN:
+                    svc.cannot_find(self.floor, alert.alert_id, "looked, nothing on that rack")
+                    self.trace.alerts_escalated += 1
+                else:
+                    svc.close_alert(self.boss, alert.alert_id, "checked, nothing there")
+                    self.trace.alerts_closed += 1
+                continue
+            if not careful and self.rng.random() >= self.noise.staff_find:
+                continue  # busy: it waits for the next round
+            moved = min(real, alert.quantity)
+            self.trace.units_moved += moved
+            self._misplaced_real[key] -= moved
+            self.real[key[1]] += moved
+            self._changed(key[1], self._now(), takers=[])
+            done = svc.mark_moved_back(self.floor, alert.alert_id, moved)
+            if done.state is AlertState.FIXED:
+                self.trace.alerts_fixed += 1
+                born = self._alert_born.get(alert.alert_id, self._now())
+                self.trace.fix_seconds.append(self._now() - born)
 
     def _return_misplaced(self, key: tuple[str, str], qty: int) -> None:
         sku = key[1]
@@ -615,6 +695,10 @@ class Engine:
 
     def _close(self) -> None:
         """Closing time: staff clear every misplaced unit, then every rack is recounted."""
+        if self.use_alerts:
+            for _ in range(3):  # open alerts, then the ones that went to the manager
+                self._staff_alerts(careful=True)
+            self.trace.alerts_left = len(self.alertsvc.list_alerts(self.floor, self.store.store_id))
         for key, qty in list(self._misplaced_real.items()):
             if qty <= 0:
                 continue

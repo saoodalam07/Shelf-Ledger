@@ -23,6 +23,7 @@ EXPECTED = {
     Role.MANAGER: {
         P.CART_VIEW,
         P.SHELF_ALERT_VIEW,
+        P.SHELF_ALERT_CLOSE,
         P.EXIT_ALERT_VIEW,
         P.LEDGER_VIEW,
         P.CASE_VIEW,

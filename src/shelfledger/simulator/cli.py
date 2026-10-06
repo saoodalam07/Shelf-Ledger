@@ -65,6 +65,19 @@ def describe(summary: Summary) -> dict[str, float | int]:
         ),
         **(
             {
+                "alerts_opened": summary.total("alerts_opened"),
+                "alerts_fixed_by_staff": summary.total("alerts_fixed"),
+                "alerts_sent_to_manager": summary.total("alerts_escalated"),
+                "alerts_closed_by_manager": summary.total("alerts_closed"),
+                "phantom_alerts": summary.total("phantom_alerts"),
+                "minutes_to_fix": round(summary.alert_fix_minutes, 1),
+                "alerts_left_live": summary.total("alerts_left"),
+            }
+            if any(card.alerts_used for card in summary.cards)
+            else {}
+        ),
+        **(
+            {
                 "desk_paid_after_check": desk("paid_after_check"),
                 "desk_false_alarms_cleared": desk("false_alarm"),
                 "desk_losses_confirmed": desk("loss_confirmed"),
@@ -117,6 +130,16 @@ def main(argv: list[str] | None = None) -> int:
             action="store_true",
             help="bills come from trolley carts: a trolley camera plus a cashier",
         )
+        p.add_argument(
+            "--alerts",
+            action="store_true",
+            help="a wrong-rack item opens a shelf alert that floor staff work through",
+        )
+        p.add_argument(
+            "--camera-only",
+            action="store_true",
+            help="put-backs count only when the camera sees them (the rack count does not help)",
+        )
     run.add_argument("--noise", choices=sorted(PRESETS), default="realistic")
     sweep.add_argument("--base", choices=sorted(PRESETS), default="perfect")
 
@@ -137,6 +160,8 @@ def main(argv: list[str] | None = None) -> int:
             only=args.scenario,
             desk=args.desk,
             carts=args.carts,
+            rise_confirm=not args.camera_only,
+            alerts=args.alerts,
         )
         data = describe(summary)
         print(json.dumps(data, indent=2) if args.json else _table([(args.noise, data)]))
@@ -157,6 +182,8 @@ def main(argv: list[str] | None = None) -> int:
             only=args.scenario,
             desk=args.desk,
             carts=args.carts,
+            rise_confirm=not args.camera_only,
+            alerts=args.alerts,
         )
         rows.append((f"{args.knob}={text}", describe(summary)))
         failed = failed or bool(summary.invariant_failures)

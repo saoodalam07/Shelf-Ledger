@@ -101,6 +101,7 @@ class NoiseConfig:
     putback_detect: float = 1.0  # a put-back is linked to the person who did it
     misplace_detect: float = 1.0  # a unit left on the wrong rack is recognised as such
     staff_find: float = 1.0  # staff find and return a flagged misplaced unit on their round
+    phantom_sighting: float = 0.0  # the camera reports a misplaced item that is not there
     # the trolley camera and the cashier (only used when the simulator runs with carts)
     cart_miss: float = 0.0  # a unit in the trolley is not noticed by the trolley camera
     cart_confuse: float = 0.0  # the camera names the wrong product (sometimes very sure)
@@ -132,6 +133,7 @@ class NoiseConfig:
             putback_detect=0.9,
             misplace_detect=0.85,
             staff_find=0.9,
+            phantom_sighting=0.03,
             cart_miss=0.03,
             cart_confuse=0.03,
             cart_unknown=0.03,
@@ -152,6 +154,7 @@ class NoiseConfig:
             putback_detect=0.7,
             misplace_detect=0.6,
             staff_find=0.7,
+            phantom_sighting=0.10,
             cart_miss=0.10,
             cart_confuse=0.08,
             cart_unknown=0.08,

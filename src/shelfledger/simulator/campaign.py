@@ -28,12 +28,24 @@ def run_day(
     only: str | None = None,
     desk: bool = False,
     carts: bool = False,
+    rise_confirm: bool = True,
+    alerts: bool = False,
 ) -> DayResult:
     """One simulated day in a brand-new fake store."""
     store = Store(app_url)
     plan = plan_day(seed, store.names, visits, only=only, day_seconds=DAY_SECONDS)
     close = max([DAY_SECONDS] + [v.exit_at + 60.0 for v in plan])
-    engine = Engine(store, noise, seed, close_at=close, app_url=app_url, desk=desk, carts=carts)
+    engine = Engine(
+        store,
+        noise,
+        seed,
+        close_at=close,
+        app_url=app_url,
+        desk=desk,
+        carts=carts,
+        rise_confirm=rise_confirm,
+        alerts=alerts,
+    )
     engine.run(plan)
     report = engine.audit()
     return DayResult(seed, score(engine, report), engine.trace.log)
@@ -52,6 +64,12 @@ class Summary:
         unpaid = self.total("unpaid_groups")
         hit = self.total("flagged_correctly") + self.total("tied_covered")
         return hit / unpaid if unpaid else 1.0
+
+    @property
+    def alert_fix_minutes(self) -> float:
+        """Average minutes from the first sighting to the item being moved back."""
+        fixed = self.total("alerts_fixed")
+        return self.total("alert_fix_seconds") / fixed / 60.0 if fixed else 0.0
 
     @property
     def precision(self) -> float:
@@ -91,9 +109,21 @@ def run_campaign(
     only: str | None = None,
     desk: bool = False,
     carts: bool = False,
+    rise_confirm: bool = True,
+    alerts: bool = False,
 ) -> Summary:
     cards = [
-        run_day(app_url, seed, noise, visits=visits, only=only, desk=desk, carts=carts).card
+        run_day(
+            app_url,
+            seed,
+            noise,
+            visits=visits,
+            only=only,
+            desk=desk,
+            carts=carts,
+            rise_confirm=rise_confirm,
+            alerts=alerts,
+        ).card
         for seed in seeds
     ]
     return Summary(len(cards), cards)

@@ -186,8 +186,21 @@ def test_a_confused_tracker_hurts_precision_and_recall(app_url):
 
 def test_missed_put_backs_cause_false_reviews(app_url):
     base = run_campaign(app_url, range(50, 52), NoiseConfig.perfect(), visits=40)
-    noisy = run_campaign(app_url, range(50, 52), NoiseConfig(putback_detect=0.0), visits=40)
+    noisy = run_campaign(
+        app_url, range(50, 52), NoiseConfig(putback_detect=0.0), visits=40, rise_confirm=False
+    )
     assert base.false_alarm_rate == 0.0 and noisy.false_alarm_rate > 0.0
+
+
+def test_the_rack_count_settles_put_backs_the_camera_missed(app_url):
+    camera_missed = NoiseConfig(putback_detect=0.0)
+    seeds = range(50, 53)
+    camera_only = run_campaign(app_url, seeds, camera_missed, visits=40, rise_confirm=False)
+    with_count = run_campaign(app_url, seeds, camera_missed, visits=40)
+    assert with_count.false_alarm_rate < camera_only.false_alarm_rate
+    assert with_count.precision >= camera_only.precision
+    assert with_count.invariant_failures == [] and camera_only.invariant_failures == []
+    assert with_count.recall >= camera_only.recall - 0.02  # no real taker is lost to it
 
 
 def test_a_camera_that_misses_changes_is_caught_by_the_audit(app_url):
@@ -355,7 +368,7 @@ def test_a_tie_is_left_for_a_person_not_dismissed(app_url):
 
 def test_false_alarms_are_dismissed_and_the_rack_count_makes_the_audit_agree(app_url):
     noisy = NoiseConfig(putback_detect=0.0)
-    card = run_day(app_url, 51, noisy, visits=40, desk=True).card
+    card = run_day(app_url, 51, noisy, visits=40, desk=True, rise_confirm=False).card
     assert card.invariant_failures == []
     assert card.desk_outcomes.get("false_alarm", 0) > 0
     assert card.case_states.get("Dismissed", 0) == card.desk_outcomes["false_alarm"]
@@ -509,3 +522,69 @@ def test_billing_a_unit_the_person_really_holds_is_not_an_overcharge(app_url):
     assert card.carts_paid == 10 and card.overbilled_units == 0
     assert card.bills_exact < card.carts_paid
     assert card.invariant_failures == []
+
+
+# ------------------------------------------------------------------- shelf alerts
+
+
+@pytest.mark.parametrize("name", sorted(SCENARIOS))
+def test_with_alerts_and_perfect_sensors_every_story_still_matches_the_truth(app_url, name):
+    result = run_day(app_url, 0, NoiseConfig.perfect(), visits=8, only=name, alerts=True)
+    assert result.card.deviations() == [], name
+    assert result.card.alerts_used and result.card.alerts_left == 0
+
+
+def test_every_wrong_rack_item_gets_an_alert_and_staff_move_it_back(app_url):
+    card = run_day(app_url, 1, NoiseConfig.perfect(), visits=8, only="misplacer", alerts=True).card
+    assert card.alerts_opened > 0
+    assert card.alerts_fixed == card.alerts_opened and card.alerts_closed == 0
+    assert card.states.get("Returned") == card.alerts_opened
+    assert card.alert_fix_seconds > 0 and card.deviations() == []
+
+
+def test_staff_who_never_get_to_it_make_alerts_go_to_the_manager_in_time(app_url):
+    busy = NoiseConfig(staff_find=0.0)
+    card = run_day(app_url, 1, busy, visits=8, only="misplacer", alerts=True).card
+    assert card.alerts_escalated == card.alerts_opened > 0  # none was dealt with in 30 minutes
+    assert card.alerts_left == 0 and card.invariant_failures == []  # closing time clears them
+
+
+def test_wrong_camera_reports_are_found_empty_and_closed_by_a_manager(app_url):
+    ghosts = NoiseConfig(phantom_sighting=1.0)
+    card = run_day(app_url, 2, ghosts, visits=30, only="changed_mind_partial", alerts=True).card
+    assert card.phantom_alerts > 0
+    # staff say "not there" and a manager closes each one (a repeat of a live report merges)
+    assert 0 < card.alerts_closed <= card.phantom_alerts
+    assert card.alerts_closed == card.alerts_escalated
+    assert card.alerts_left == 0 and card.invariant_failures == []
+
+
+def test_a_wrong_report_never_hides_a_real_taker(app_url):
+    ghosts = NoiseConfig(phantom_sighting=1.0)
+    plain = run_campaign(app_url, range(70, 72), NoiseConfig.perfect(), visits=40, alerts=True)
+    wrong = run_campaign(app_url, range(70, 72), ghosts, visits=40, alerts=True)
+    assert wrong.recall >= plain.recall and wrong.invariant_failures == []
+
+
+def test_an_item_the_camera_never_sees_on_the_wrong_rack_opens_no_alert(app_url):
+    blind = NoiseConfig(misplace_detect=0.0)
+    card = run_day(app_url, 1, blind, visits=8, only="misplacer", alerts=True).card
+    assert card.alerts_opened == 0 and card.invariant_failures == []
+
+
+def test_the_alert_run_keeps_every_safety_rule_with_bad_sensors(app_url):
+    for seed in (30, 31):
+        card = run_day(
+            app_url, seed, NoiseConfig.harsh(), visits=50, desk=True, carts=True, alerts=True
+        ).card
+        assert card.invariant_failures == []
+        assert card.alerts_left == 0
+
+
+def test_the_cli_reports_alerts(app_url, monkeypatch, capsys):
+    monkeypatch.setenv("APP_DATABASE_URL", app_url)
+    code = cli.main(
+        ["run", "--noise", "realistic", "--days", "1", "--visits", "12", "--alerts", "--json"]
+    )
+    data = json.loads(capsys.readouterr().out)
+    assert code == 0 and "alerts_opened" in data and data["alerts_left_live"] == 0

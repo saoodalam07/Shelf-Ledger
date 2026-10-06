@@ -59,6 +59,14 @@ class Scorecard:
     cashier_checks: int = 0
     cashier_blind: int = 0
     carts_not_billed: int = 0
+    alerts_used: bool = False
+    alerts_opened: int = 0
+    alerts_fixed: int = 0  # staff moved the item back
+    alerts_escalated: int = 0  # went to the manager
+    alerts_closed: int = 0  # the manager closed it
+    phantom_alerts: int = 0  # reports of misplaced items that were never there
+    alert_fix_seconds: float = 0.0  # total time from first sighting to the item moved back
+    alerts_left: int = 0  # still live after closing time
 
     @property
     def recall(self) -> float:
@@ -110,6 +118,13 @@ class Scorecard:
             )
         if self.carts_used and self.carts_not_billed:
             found.append(f"{self.carts_not_billed} cart(s) ended with nothing to bill")
+        if self.alerts_used:
+            if self.alerts_left:
+                found.append(f"{self.alerts_left} shelf alert(s) still live at closing")
+            if self.phantom_alerts:
+                found.append(f"{self.phantom_alerts} phantom alert(s)")
+            if self.alerts_opened != self.alerts_fixed:
+                found.append(f"alerts opened={self.alerts_opened} fixed={self.alerts_fixed}")
         for state in ("Pending", "Misplaced"):
             if self.states.get(state):
                 found.append(f"{self.states[state]} unit(s) left {state}")
@@ -241,6 +256,11 @@ def score(engine: Engine, report: AuditReport) -> Scorecard:
     card.overbilled_units, card.underbilled_units = trace.cart_over, trace.cart_under
     card.cashier_checks, card.cashier_blind = trace.cashier_checks, trace.cashier_blind
     card.carts_not_billed = trace.carts_not_billed
+    card.alerts_used = engine.use_alerts
+    card.alerts_opened, card.alerts_fixed = trace.alerts_opened, trace.alerts_fixed
+    card.alerts_escalated, card.alerts_closed = trace.alerts_escalated, trace.alerts_closed
+    card.phantom_alerts, card.alerts_left = trace.phantoms, trace.alerts_left
+    card.alert_fix_seconds = sum(trace.fix_seconds)
     card.desk_outcomes = dict(engine.trace.desk_closed)
     card.desk_stuck = engine.trace.desk_stuck
     for line in report.lines:
@@ -323,6 +343,8 @@ def _invariants(conn, engine: Engine, names: dict) -> list[str]:
 
     if engine.use_carts:
         failures += _cart_invariants(conn, store.store_id, trace)
+    if engine.use_alerts:
+        failures += _alert_invariants(conn, store.store_id, trace)
 
     columns = {
         row[0]
@@ -333,6 +355,42 @@ def _invariants(conn, engine: Engine, names: dict) -> list[str]:
     }
     if columns != TRACK_COLUMNS:
         failures.append(f"person_track holds more than anonymous data: {sorted(columns)}")
+    return failures
+
+
+def _alert_invariants(conn, store_id: str, trace) -> list[str]:
+    """Rules of the shelf alerts that must hold whatever the camera and the staff did."""
+    failures: list[str] = []
+    rows = conn.execute(
+        "SELECT state, resolution, note, escalated_why FROM shelf_alert WHERE store_id = %s",
+        (store_id,),
+    ).fetchall()
+    live = [row for row in rows if row[0] in ("Open", "Escalated")]
+    if live:
+        failures.append(f"{len(live)} shelf alert(s) were left live at closing")
+    for state, resolution, note, why in rows:
+        text = f"{note or ''} {why or ''}".lower()
+        if any(word in text for word in BANNED_WORDS):
+            failures.append("a shelf alert uses accusing words")
+        if state == "Fixed" and resolution != "moved_back":
+            failures.append(f"a fixed alert says {resolution}")
+    # a unit the ledger calls "moved back by staff" must really have been carried back
+    returned = conn.execute(
+        "SELECT count(*) FROM ledger_entry e JOIN shelf_event s ON s.event_id = e.event_id "
+        "JOIN lane l ON l.lane_id = s.lane_id WHERE l.store_id = %s AND e.state = 'Returned' "
+        "AND e.resolution_ref LIKE %s",
+        (store_id, "moved back by staff%"),
+    ).fetchone()[0]
+    if returned > trace.units_moved:
+        failures.append(f"{returned} units marked moved back but staff moved {trace.units_moved}")
+    unaudited = conn.execute(
+        "SELECT count(*) FROM shelf_alert a WHERE a.store_id = %s AND NOT EXISTS ("
+        "SELECT 1 FROM audit_log g WHERE g.object = 'shelf_alert:' || a.alert_id::text "
+        "AND g.action = 'shelf_alert.opened')",
+        (store_id,),
+    ).fetchone()[0]
+    if unaudited:
+        failures.append(f"{unaudited} shelf alert(s) have no audit-log entry")
     return failures
 
 

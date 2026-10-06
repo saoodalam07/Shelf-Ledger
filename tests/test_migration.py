@@ -25,6 +25,7 @@ EXPECTED_TABLES = {
     "stock_movement",
     "stock_audit",
     "cart_track",
+    "shelf_alert",
 }
 
 
