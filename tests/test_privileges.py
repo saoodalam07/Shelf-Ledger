@@ -22,7 +22,7 @@ def test_app_user_can_delete_retention_tables(app_conn):
     # evidence, person_track and cart_line are deletable by design (retention rules)
     app_conn.execute("DELETE FROM evidence")
     app_conn.execute("DELETE FROM person_track")
-    app_conn.execute("DELETE FROM cart_line")
+    app_conn.execute("DELETE FROM cart_line WHERE false")  # the right is what is tested
 
 
 def test_app_user_cannot_create_tables(app_conn):

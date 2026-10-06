@@ -5,10 +5,11 @@ stock ledger that links unbilled shelf removals to a checkout (M3). Requirements
 (`docs/`). Alerts always say "review needed"; nothing ever charges or accuses a customer
 automatically.
 
-**Status: Task 5 (case service) done.** On top of the foundation, identity, ledger and simulator
-there is now the life of a review case: a reviewer opens the alert, sees what was taken and when,
-which camera minutes to watch, and closes it with a written reason. No camera, tracker or cart
-logic and no AI yet.
+**Status: Task 6 (cart service) done.** On top of the foundation, identity, ledger, case service
+and simulator there is now the live bill of a numbered trolley: the trolley camera adds and
+removes lines, the cashier confirms or fixes the ones the camera is unsure of, generates the bill,
+and takes payment, which also clears what the racks saw that customer take. No camera, tracker or
+AI model yet: they report to these services through the simulator for now.
 
 ## Layout
 
@@ -17,6 +18,7 @@ docs/       SRS, threat model, runbooks
 src/shelfledger/identity/   identity service (Python package)
 src/shelfledger/ledger/     ledger service: stock, entries, cases, daily audit
 src/shelfledger/cases/      case service: look at a review case and close it
+src/shelfledger/carts/      cart service: the live bill of a trolley, from camera to payment
 services/   reserved for the runnable service entry points (cart, shelf, ledger) in later tasks
 src/shelfledger/simulator/  fake store, people and sensors, plus the referee
 simulator/  reserved for recorded scenario files
@@ -177,6 +179,65 @@ written reason of 3 to 500 characters. The database refuses impossible changes (
 never changes again) and the audit log records who viewed the case, who looked at the evidence,
 who decided and why.
 
+## Cart service
+
+Python package `shelfledger.carts`. Every trolley has a number. A cart follows that trolley:
+
+```
+Open (camera builds the bill) -> Finalised (cashier generated it) -> Paid -> Closed
+Open -> Manual (cashier scans everything, camera reports are ignored; cannot go back)
+Finalised -> Open / Manual   the cashier reopens it, with a reason, before payment
+Open / Manual / Finalised -> Closed   a cancellation, with a reason
+```
+
+```python
+from shelfledger.carts import CartService
+
+carts = CartService(connect_with(APP_DATABASE_URL), identity, ledger)
+cart = carts.open_cart(cashier, "s1", trolley_no=4)
+carts.link_track(cart, track_id)  # the camera ties a person to the trolley
+carts.camera_add(cart, sku_id, 2, confidence=0.93)  # the trolley camera saw 2 units go in
+carts.camera_remove(cart, sku_id, 1)  # and 1 come out
+view = carts.get_cart(cashier, cart)  # lines, total, what waits for the cashier
+bill = carts.generate_bill(cashier, cart)  # refused while a line still waits
+payment = carts.record_payment(cashier, cart, "counter-1")
+carts.close_cart(cashier, cart)  # the trolley is free again
+```
+
+**Nobody is charged for something a person has not looked at.** The camera names each line with
+a confidence. `High` (0.85 and up, adjustable in `CartSettings`) counts by itself. `Medium` and
+`Low` wait for the cashier to confirm or fix them. Below 0.30, or when the camera cannot name the
+product, the line is `Unknown`: the camera's guess is shown as a hint and the cashier picks the
+product. The bill cannot be generated until every such line is dealt with.
+
+**A second witness protects the customer.** When people are tied to the trolley, the cart is
+compared with what the rack cameras say those people took. If the cart holds more units of a
+product than the racks saw taken, those lines also wait for the cashier ("the rack cameras saw
+fewer units taken than the cart holds"). The reverse (the racks saw more than the cart holds) is
+only a hint, because the exit line already covers it. When the camera could not tell two people
+apart, a unit counts only as a share for each, rounded down, so a tie makes this check more
+cautious, never more generous.
+
+**The cashier can fix the bill but cannot hide a pick.** Lowering a quantity or removing a line
+needs a written reason (3 to 200 characters) and is audited. The units stay in the ledger, so the
+exit line still alerts if the person walks out with them. Cancelling a cart changes nothing there
+either.
+
+**Paying is one step that cannot half-happen.** The bill record, the cart turning `Paid` and the
+ledger clearing the customer's units run in one transaction (`record_pos_bill_in`), and the cart
+is locked while it happens, so two cashiers paying at once make exactly one bill. Prices are
+frozen when the bill is generated. A generated bill is frozen by the database itself, whoever
+asks: its lines cannot be added, changed or deleted until a cashier reopens it. Payment details
+(card, cash) stay in the POS; nothing about them is stored here.
+
+Smaller rules: a camera report on a manual, generated, paid or closed cart is answered with
+`accepted=False` instead of an error. A change the camera sees after the bill was generated is
+counted and shown to the cashier ("reopen and check the trolley"). A camera put-back of something
+that was never in the cart is audited and leaves the cart as it is. A person can be tied to only
+one unpaid cart at a time. Only `cashier` can edit carts, `manager` can look, other roles cannot,
+and everyone only in their own store. Views show how many people are tied to a trolley, never
+who. Every change is in the audit log.
+
 ## Simulator
 
 Python package `shelfledger.simulator`. It plays a shopping day against the real ledger and the
@@ -189,6 +250,7 @@ shelfledger-simulate scenarios                          # the shopping stories
 shelfledger-simulate run --noise realistic --days 5     # perfect | realistic | harsh
 shelfledger-simulate sweep camera_miss 0,0.1,0.2        # vary one sensor setting
 shelfledger-simulate run --desk                          # a reviewer checks every flagged person
+shelfledger-simulate run --carts                         # bills come from trolley carts
 ```
 
 It needs `APP_DATABASE_URL` and a migrated database, like the tests. Every run uses a brand-new
@@ -210,6 +272,31 @@ nothing is found the case is dismissed as a false alarm. When the camera saw a t
 left with a person instead of being dismissed by a guess. With realistic sensors a 3-day run
 (222 shopper groups) closed 23 cases as paid, 7 as false alarms and 13 as losses, left 16 tie
 cases for a person to look at, and had no safety failures.
+
+**Trolley carts** (`--carts`): the bill now comes from the cart. The trolley camera reports what
+is in the trolley with mistakes (a unit missed, the wrong product named, sometimes very sure; an
+item it cannot name; a count one too high), a simulated cashier deals with flagged lines (a
+careful one looks at the trolley, a careless one taps through), and what is billed is whatever the
+cart ended up holding. The referee compares every bill with what was really in the trolley and
+checks that every paid cart equals its bill, no billed line was left unchecked, and every cart
+was closed. Measured (5 days, about 250 bills each):
+
+| Sensors | Exact bills | Units overcharged | Units left off the bill | Lines the cashier checked |
+| --- | --- | --- | --- | --- |
+| perfect | 100% | 0 | 0 | 1 (a tie made the rack check cautious) |
+| realistic | 92% | 5 | 23 | 89 (3 blind taps) |
+| realistic, careful cashier | 92% | 1 | 19 | 89 |
+| harsh | 88% | 6 | 44 | 249 (22 blind taps) |
+| harsh, careful cashier | 94% | 0 | 15 | 247 |
+
+"Overcharged" means billed for more units of a product than the customer really held and had not
+paid for. A careful cashier makes it nearly vanish (1 unit in the realistic run, 0 in the harsh
+one); what is left comes from blind taps and, once, from two mistakes at once: the camera counted
+one too many and the tracker had wrongly credited a neighbour's pick to the customer, so the rack
+check agreed. In a separate 16-day run with a sound tracker, a camera that is wrong a lot (wrong
+product 20%, count one too high 30%, unnamed 10%, missed 10%) and a careful cashier, 660 bills
+had 0 units overcharged and no safety failure. Units left off the bill are not lost: the exit line flags
+them.
 
 **Two kinds of checks.** Safety rules must hold under any noise, so a failure is a bug: every
 unit the camera saw leave has exactly one entry; nothing is cleared that was not billed; the

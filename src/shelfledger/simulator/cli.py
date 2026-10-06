@@ -51,6 +51,20 @@ def describe(summary: Summary) -> dict[str, float | int]:
         "safety_failures": len(summary.invariant_failures),
         **(
             {
+                "carts_paid": summary.total("carts_paid"),
+                "bills_exact": round(
+                    summary.total("bills_exact") / max(summary.total("carts_paid"), 1), 3
+                ),
+                "overbilled_units": summary.total("overbilled_units"),
+                "underbilled_units": summary.total("underbilled_units"),
+                "cashier_checks": summary.total("cashier_checks"),
+                "cashier_blind_taps": summary.total("cashier_blind"),
+            }
+            if any(card.carts_used for card in summary.cards)
+            else {}
+        ),
+        **(
+            {
                 "desk_paid_after_check": desk("paid_after_check"),
                 "desk_false_alarms_cleared": desk("false_alarm"),
                 "desk_losses_confirmed": desk("loss_confirmed"),
@@ -70,6 +84,8 @@ def _table(rows: list[tuple[str, dict[str, float | int]]]) -> str:
         "units_found_late_by_sweep",
         "safety_failures",
     ]
+    if any("bills_exact" in data for _, data in rows):
+        keys += ["bills_exact", "overbilled_units", "underbilled_units"]
     lines = [f"{'setting':28}" + "".join(f"{k:>26}" for k in keys)]
     for label, data in rows:
         lines.append(f"{label:28}" + "".join(f"{data[k]:>26}" for k in keys))
@@ -96,6 +112,11 @@ def main(argv: list[str] | None = None) -> int:
             action="store_true",
             help="a security reviewer stops and checks every flagged person at the exit",
         )
+        p.add_argument(
+            "--carts",
+            action="store_true",
+            help="bills come from trolley carts: a trolley camera plus a cashier",
+        )
     run.add_argument("--noise", choices=sorted(PRESETS), default="realistic")
     sweep.add_argument("--base", choices=sorted(PRESETS), default="perfect")
 
@@ -115,6 +136,7 @@ def main(argv: list[str] | None = None) -> int:
             visits=args.visits,
             only=args.scenario,
             desk=args.desk,
+            carts=args.carts,
         )
         data = describe(summary)
         print(json.dumps(data, indent=2) if args.json else _table([(args.noise, data)]))
@@ -128,7 +150,13 @@ def main(argv: list[str] | None = None) -> int:
     for text in args.values.split(","):
         noise = dataclasses.replace(base, **{args.knob: float(text)})
         summary = run_campaign(
-            url, seeds, noise, visits=args.visits, only=args.scenario, desk=args.desk
+            url,
+            seeds,
+            noise,
+            visits=args.visits,
+            only=args.scenario,
+            desk=args.desk,
+            carts=args.carts,
         )
         rows.append((f"{args.knob}={text}", describe(summary)))
         failed = failed or bool(summary.invariant_failures)

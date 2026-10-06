@@ -15,6 +15,7 @@ from collections import defaultdict
 from dataclasses import dataclass, field
 from uuid import UUID
 
+from shelfledger.carts import CartConflict, CartService, EmptyCart, NeedsCheck
 from shelfledger.cases import CaseService, CaseState, Outcome
 from shelfledger.identity import IdentityService, connect_with
 from shelfledger.ledger import Candidate, LedgerService
@@ -54,6 +55,14 @@ class RunTrace:
         0  # cases the desk left in review because the camera could not tell people apart
     )
     desk_closed: dict[str, int] = field(default_factory=dict)  # outcome -> cases
+    # trolley bills (only when the engine runs with carts)
+    carts_paid: int = 0
+    bills_exact: int = 0  # the bill matched what was really in the trolley
+    cart_over: int = 0  # units billed that were not in the trolley
+    cart_under: int = 0  # units in the trolley that the bill left out
+    cashier_checks: int = 0  # flagged lines a cashier had to look at
+    cashier_blind: int = 0  # flagged lines the cashier tapped without really looking
+    carts_not_billed: int = 0  # carts that ended with nothing to bill
     log: list[str] = field(default_factory=list)
 
 
@@ -102,8 +111,12 @@ class Engine:
         staff_round: float = STAFF_ROUND_SECONDS,
         desk: bool = False,
         pay_when_stopped: float = 0.7,
+        carts: bool = False,
     ) -> None:
         self.desk = desk
+        self.use_carts = carts
+        self._trolley = 0
+        self._admin = None
         self.pay_when_stopped = pay_when_stopped
         self.store = store
         self.noise = noise
@@ -116,7 +129,12 @@ class Engine:
         self.paid_after_stop: dict[str, dict[str, int]] = defaultdict(lambda: defaultdict(int))
         if desk:
             self.cases = CaseService(connect_with(app_url), identity, clock=self.clock)
-            self.reviewer = self._hire_reviewer(identity)
+            self.reviewer = self._hire(identity, "reviewer")
+        if carts:
+            self.cartsvc = CartService(
+                connect_with(app_url), identity, self.ledger, clock=self.clock
+            )
+            self.cashier = self._hire(identity, "cashier")
         self.trace = RunTrace()
         self.outcomes: dict[str, VisitOutcome] = {}
         self.groups: dict[str, list[str]] = defaultdict(list)
@@ -133,16 +151,17 @@ class Engine:
         self._heap: list[tuple[float, int, int, object]] = []
         self._seq = 0
 
-    def _hire_reviewer(self, identity: IdentityService):
-        """A security reviewer for this store, created the same way an operator would."""
+    def _hire(self, identity: IdentityService, role: str):
+        """A staff member for this store, created the same way an operator would."""
         sid = self.store.store_id
-        password = f"desk-{uuid.uuid4().hex}"
-        identity.bootstrap_admin(username=f"admin-{sid}", password=password, store_id=sid)
-        admin = identity.login(f"admin-{sid}", password).actor
+        password = f"sim-{uuid.uuid4().hex}"
+        if self._admin is None:
+            identity.bootstrap_admin(username=f"admin-{sid}", password=password, store_id=sid)
+            self._admin = identity.login(f"admin-{sid}", password).actor
         identity.create_user(
-            admin, username=f"desk-{sid}", password=password, role="reviewer", store_id=sid
+            self._admin, username=f"{role}-{sid}", password=password, role=role, store_id=sid
         )
-        return identity.login(f"desk-{sid}", password).actor
+        return identity.login(f"{role}-{sid}", password).actor
 
     # ------------------------------------------------------------------ scheduling
 
@@ -273,6 +292,10 @@ class Engine:
                 lines[sku] = lines.get(sku, 0) + min(qty, room)
         if not lines:
             return
+        if self.use_carts:
+            held_unpaid = {s: in_hand[s] - self.paid[visit.key][s] for s in in_hand}
+            self._pay_with_cart(visit, members, lines, held_unpaid, at)
+            return
         self.ledger.record_pos_bill(
             store_id=self.store.store_id,
             counter_id="c1",
@@ -285,6 +308,134 @@ class Engine:
             self.paid[visit.key][sku] += qty
             self.trace.bill_units[sku] = self.trace.bill_units.get(sku, 0) + qty
         self.trace.log.append(f"{at:8.1f} {visit.visit_id} pays {lines}")
+
+    # -------------------------------------------------------- trolley cart at the counter
+
+    def _pay_with_cart(
+        self,
+        visit: Visit,
+        members: list[str],
+        lines: dict[str, int],
+        held_unpaid: dict[str, int],
+        at: float,
+    ):
+        """The bill comes from the cart, not from the script. The trolley camera reports what it
+        sees (with mistakes), the cashier deals with flagged lines, and what is billed is
+        whatever the cart ended up holding. `lines` is what is visible in the trolley;
+        `held_unpaid` is everything the people really hold and have not paid for (a hidden unit
+        counts here but not in `lines`), which is what a customer can fairly be billed for."""
+        svc, me = self.cartsvc, self.cashier
+        self._trolley += 1
+        cart_id = svc.open_cart(me, self.store.store_id, self._trolley)
+        for track in self._bill_tracks(members):
+            try:
+                svc.link_track(cart_id, track)
+            except CartConflict:
+                pass
+        self._trolley_camera(cart_id, lines)
+        self._cashier_checks(cart_id, lines)
+        try:
+            bill = svc.generate_bill(me, cart_id)
+        except (EmptyCart, NeedsCheck):
+            svc.close_cart(me, cart_id, reason="nothing could be billed")
+            self.trace.carts_not_billed += 1
+            self.trace.log.append(f"{at:8.1f} {visit.visit_id} cart not billed, truth {lines}")
+            return
+        billed = {line.product: line.quantity for line in bill.lines}
+        svc.record_payment(me, cart_id, "c1")
+        svc.close_cart(me, cart_id)
+        self.trace.bills_sent += 1
+        self.trace.carts_paid += 1
+        self.trace.bills_exact += billed == lines
+        over = {
+            s: n - held_unpaid.get(s, 0) for s, n in billed.items() if n > held_unpaid.get(s, 0)
+        }
+        self.trace.cart_over += sum(over.values())
+        if over:
+            self.trace.log.append(f"{at:8.1f} {visit.visit_id} OVERBILLED {over}")
+        self.trace.cart_under += sum(max(n - billed.get(s, 0), 0) for s, n in lines.items())
+        for sku, qty in billed.items():
+            self.paid[visit.key][sku] += qty
+            self.trace.bill_units[sku] = self.trace.bill_units.get(sku, 0) + qty
+        self.trace.log.append(f"{at:8.1f} {visit.visit_id} pays {billed} (truth {lines})")
+
+    def _trolley_camera(self, cart_id, lines: dict[str, int]) -> None:
+        """What the trolley camera tells the cart about what is in the trolley."""
+        n, names = self.noise, self.store.names
+        for sku, qty in lines.items():
+            seen = sum(1 for _ in range(qty) if self.rng.random() >= n.cart_miss)
+            if seen and n.cart_count_error and self.rng.random() < n.cart_count_error:
+                seen += 1
+            if not seen:
+                continue
+            roll = self.rng.random()
+            if roll < n.cart_unknown:
+                self.cartsvc.camera_add(cart_id, None, seen, 0.9)
+            elif roll < n.cart_unknown + n.cart_confuse:
+                other = self.rng.choice([x for x in names if x != sku])
+                sure = self.rng.choice((0.45, 0.7, 0.9, 0.95))
+                self.cartsvc.camera_add(cart_id, self.store.sku_id[other], seen, sure)
+            elif roll < n.cart_unknown + n.cart_confuse + n.cart_unsure:
+                self.cartsvc.camera_add(
+                    cart_id, self.store.sku_id[sku], seen, self.rng.uniform(0.35, 0.84)
+                )
+            else:
+                self.cartsvc.camera_add(
+                    cart_id, self.store.sku_id[sku], seen, self.rng.uniform(0.86, 0.99)
+                )
+
+    def _barcode(self, sku: str) -> str:
+        with self.store.connect() as conn:
+            return conn.execute(
+                "SELECT barcode FROM sku WHERE sku_id = %s", (self.store.sku_id[sku],)
+            ).fetchone()[0]
+
+    def _cashier_checks(self, cart_id, truth: dict[str, int]) -> None:
+        """A flagged line makes the cashier look at the trolley. A careful cashier then makes
+        the cart match what is really there, and scans anything the cart still lacks. A
+        careless one just taps through the flagged lines."""
+        svc, me = self.cartsvc, self.cashier
+        view = svc.get_cart(me, cart_id)
+        flagged = [line for line in view.lines if line.check]
+        if not flagged:
+            return
+        self.trace.cashier_checks += len(flagged)
+        careful_all = True
+        for line in flagged:
+            careful = self.rng.random() < self.noise.cashier_accuracy
+            careful_all = careful_all and careful
+            if not careful:
+                self.trace.cashier_blind += 1
+                if line.product is None:
+                    guess = self.rng.choice(self.store.names)
+                    svc.fix_line(me, line.line_id, self._barcode(guess), line.quantity)
+                else:
+                    svc.confirm_line(me, line.line_id)
+                continue
+            if line.product is None:
+                svc.remove_line(me, line.line_id, "an item the camera could not name")
+                continue
+            others = sum(
+                x.quantity
+                for x in view.lines
+                if x.product == line.product and x.line_id != line.line_id
+            )
+            want = truth.get(line.product, 0) - others
+            if want <= 0:
+                svc.remove_line(me, line.line_id, "not in the trolley")
+            elif want == line.quantity:
+                svc.confirm_line(me, line.line_id)
+            else:
+                svc.set_quantity(me, line.line_id, want, "counted the trolley")
+        if not careful_all:
+            return
+        have: dict[str, int] = defaultdict(int)
+        for line in svc.get_cart(me, cart_id).lines:
+            if line.product:
+                have[line.product] += line.quantity
+        for sku, qty in truth.items():  # looking at the trolley, the cashier scans what is missing
+            if qty > have.get(sku, 0):
+                svc.scan_item(me, cart_id, self._barcode(sku), qty - have.get(sku, 0))
 
     def _exit(self, visit: Visit, out: VisitOutcome, at: float) -> None:
         out.exited = True
@@ -317,6 +468,13 @@ class Engine:
         """The person is stopped at the exit and checked. What happens depends on the truth:
         they pay for what they carry, or nothing is found, or they cannot produce it."""
         detail = self.cases.get_case(self.reviewer, case_id)
+        if detail.summary.state is not CaseState.OPEN:
+            # a bill paid for every unit of the case before anyone got to the exit: it closed itself
+            self._tally(
+                "closed_before_check",
+                f"{self._now():8.1f} {visit.visit_id} case was already {detail.summary.state}",
+            )
+            return
         self.cases.start_review(self.reviewer, case_id)
         if detail.tied_candidates > 1:
             # the camera could not tell people apart: a person must look at the video first

@@ -51,6 +51,14 @@ class Scorecard:
     case_states: dict[str, int] = field(default_factory=dict)
     exit_cases_untouched: int = 0  # exit cases nobody at the desk took
     sweep_units: int = 0  # units that reached review through the daily sweep
+    carts_used: bool = False
+    carts_paid: int = 0
+    bills_exact: int = 0  # bills that matched what was really in the trolley
+    overbilled_units: int = 0  # billed but not in the trolley: the customer is overcharged
+    underbilled_units: int = 0  # in the trolley but not on the bill: left for the exit line
+    cashier_checks: int = 0
+    cashier_blind: int = 0
+    carts_not_billed: int = 0
 
     @property
     def recall(self) -> float:
@@ -93,6 +101,15 @@ class Scorecard:
                 found.append(f"{self.exit_cases_untouched} exit case(s) never reached the desk")
             if self.case_states.get("InReview", 0) != self.desk_stuck:
                 found.append(f"cases in review={self.case_states.get('InReview', 0)}")
+        if self.carts_used and (
+            self.bills_exact != self.carts_paid or self.overbilled_units or self.underbilled_units
+        ):
+            found.append(
+                f"bills exact={self.bills_exact}/{self.carts_paid} "
+                f"over={self.overbilled_units} under={self.underbilled_units}"
+            )
+        if self.carts_used and self.carts_not_billed:
+            found.append(f"{self.carts_not_billed} cart(s) ended with nothing to bill")
         for state in ("Pending", "Misplaced"):
             if self.states.get(state):
                 found.append(f"{self.states[state]} unit(s) left {state}")
@@ -218,6 +235,12 @@ def score(engine: Engine, report: AuditReport) -> Scorecard:
         card.sweep_units if engine.desk else max(card.open_units - card.reviewed_units, 0)
     )
     card.desk_used = engine.desk
+    card.carts_used = engine.use_carts
+    trace = engine.trace
+    card.carts_paid, card.bills_exact = trace.carts_paid, trace.bills_exact
+    card.overbilled_units, card.underbilled_units = trace.cart_over, trace.cart_under
+    card.cashier_checks, card.cashier_blind = trace.cashier_checks, trace.cashier_blind
+    card.carts_not_billed = trace.carts_not_billed
     card.desk_outcomes = dict(engine.trace.desk_closed)
     card.desk_stuck = engine.trace.desk_stuck
     for line in report.lines:
@@ -298,6 +321,9 @@ def _invariants(conn, engine: Engine, names: dict) -> list[str]:
         if f"case_record:{case_id}" not in logged:
             failures.append(f"case {case_id} has no audit-log entry")
 
+    if engine.use_carts:
+        failures += _cart_invariants(conn, store.store_id, trace)
+
     columns = {
         row[0]
         for row in conn.execute(
@@ -307,4 +333,63 @@ def _invariants(conn, engine: Engine, names: dict) -> list[str]:
     }
     if columns != TRACK_COLUMNS:
         failures.append(f"person_track holds more than anonymous data: {sorted(columns)}")
+    return failures
+
+
+def _cart_invariants(conn, store_id: str, trace) -> list[str]:
+    """Rules of the trolley bill that must hold whatever the camera and the cashier did."""
+    failures: list[str] = []
+    paid = conn.execute(
+        "SELECT count(*) FROM trolley_cart WHERE store_id = %s AND bill_id IS NOT NULL",
+        (store_id,),
+    ).fetchone()[0]
+    if paid != trace.carts_paid:
+        failures.append(f"{paid} paid carts exist but the simulator paid {trace.carts_paid}")
+    live = conn.execute(
+        "SELECT count(*) FROM trolley_cart WHERE store_id = %s AND state <> 'Closed'",
+        (store_id,),
+    ).fetchone()[0]
+    if live:
+        failures.append(f"{live} cart(s) were left open")
+
+    # the bill is exactly the cart: same products, same units, same total
+    def units(table: str, key: str) -> str:
+        return (
+            "(SELECT coalesce(json_agg(json_build_array(sku_id, q) ORDER BY sku_id), '[]'::json)"
+            f"::text FROM (SELECT sku_id, sum(quantity) q FROM {table} "
+            f"WHERE {key} = {'c.cart_id' if key == 'cart_id' else 'c.bill_id'} "
+            "AND sku_id IS NOT NULL GROUP BY sku_id) t)"
+        )
+
+    mismatched = conn.execute(
+        "SELECT count(*) FROM trolley_cart c WHERE c.store_id = %s AND c.bill_id IS NOT NULL AND ("
+        f"{units('cart_line', 'cart_id')} <> {units('pos_line', 'bill_id')} "
+        "OR c.total <> (SELECT coalesce(sum(quantity * unit_price), 0) FROM cart_line "
+        "WHERE cart_id = c.cart_id))",
+        (store_id,),
+    ).fetchone()[0]
+    if mismatched:
+        failures.append(f"{mismatched} paid cart(s) differ from their bill")
+    unchecked = conn.execute(
+        "SELECT count(*) FROM cart_line l JOIN trolley_cart c ON c.cart_id = l.cart_id "
+        "WHERE c.store_id = %s AND c.bill_id IS NOT NULL AND l.confirmed_by IS NULL "
+        "AND l.confidence_class <> 'High'",
+        (store_id,),
+    ).fetchone()[0]
+    if unchecked:
+        failures.append(f"{unchecked} billed line(s) the camera was unsure of nobody checked")
+    unknown = conn.execute(
+        "SELECT count(*) FROM cart_line l JOIN trolley_cart c ON c.cart_id = l.cart_id "
+        "WHERE c.store_id = %s AND c.bill_id IS NOT NULL AND l.sku_id IS NULL",
+        (store_id,),
+    ).fetchone()[0]
+    if unknown:
+        failures.append(f"{unknown} billed line(s) have no product")
+    unpriced = conn.execute(
+        "SELECT count(*) FROM cart_line l JOIN trolley_cart c ON c.cart_id = l.cart_id "
+        "WHERE c.store_id = %s AND c.bill_id IS NOT NULL AND l.unit_price IS NULL",
+        (store_id,),
+    ).fetchone()[0]
+    if unpriced:
+        failures.append(f"{unpriced} billed line(s) have no frozen price")
     return failures

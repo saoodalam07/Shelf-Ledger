@@ -699,6 +699,34 @@ class LedgerService:
     ) -> BillResult:
         """Store a finished bill (this is what stock counts as sold) and, when the tracks of the
         paying customer are known, clear the matching Pending units in the same transaction."""
+        with self._connect() as conn:
+            return self.record_pos_bill_in(
+                conn,
+                store_id=store_id,
+                counter_id=counter_id,
+                billed_at=billed_at,
+                lines=lines,
+                external_ref=external_ref,
+                cart_id=cart_id,
+                track_ids=track_ids,
+                ip=ip,
+            )
+
+    def record_pos_bill_in(
+        self,
+        conn: psycopg.Connection,
+        *,
+        store_id: str,
+        counter_id: str,
+        billed_at: datetime,
+        lines: Sequence[tuple[UUID, int]],
+        external_ref: str | None = None,
+        cart_id: UUID | None = None,
+        track_ids: Sequence[UUID] | None = None,
+        ip: str | None = None,
+    ) -> BillResult:
+        """Same as `record_pos_bill`, but inside a transaction the caller owns, so a bill and the
+        change that goes with it (a cart becoming Paid) succeed or fail together."""
         _aware(billed_at)
         if not lines:
             raise InvalidEvent("A bill needs at least one line.")
@@ -706,8 +734,8 @@ class LedgerService:
         for sku_id, qty in lines:
             totals[sku_id] = totals.get(sku_id, 0) + _quantity(qty)
         now = self._clock()
-        with self._connect() as conn:
-            try:
+        try:
+            with conn.transaction():
                 bill_id = conn.execute(
                     "INSERT INTO pos_bill (external_ref, store_id, counter_id, billed_at, cart_id) "
                     "VALUES (%s, %s, %s, %s, %s) RETURNING bill_id",
@@ -718,24 +746,50 @@ class LedgerService:
                         "INSERT INTO pos_line (bill_id, sku_id, quantity) VALUES (%s, %s, %s)",
                         (bill_id, sku_id, qty),
                     )
-            except psycopg.errors.ForeignKeyViolation:
-                raise UnknownReference("A product or cart on the bill does not exist.") from None
-            cleared = shortfall = 0
-            if track_ids:
-                for sku_id, qty in totals.items():
-                    result = self._clear(
-                        conn, store_id, sku_id, qty, track_ids, f"bill:{bill_id}", now, ip
-                    )
-                    cleared += len(result.cleared)
-                    shortfall += result.shortfall
-            else:
-                shortfall = sum(totals.values())
-            return BillResult(
-                bill_id=bill_id,
-                cleared=cleared,
-                shortfall=shortfall,
-                attributed=bool(track_ids),
-            )
+        except psycopg.errors.ForeignKeyViolation:
+            raise UnknownReference("A product or cart on the bill does not exist.") from None
+        cleared = shortfall = 0
+        if track_ids:
+            for sku_id, qty in totals.items():
+                result = self._clear(
+                    conn, store_id, sku_id, qty, track_ids, f"bill:{bill_id}", now, ip
+                )
+                cleared += len(result.cleared)
+                shortfall += result.shortfall
+        else:
+            shortfall = sum(totals.values())
+        return BillResult(
+            bill_id=bill_id,
+            cleared=cleared,
+            shortfall=shortfall,
+            attributed=bool(track_ids),
+        )
+
+    @staticmethod
+    def units_held_by(
+        conn: psycopg.Connection, store_id: str, track_ids: Sequence[UUID]
+    ) -> dict[UUID, int]:
+        """Units the rack cameras say these people most likely took and have not paid for yet
+        (Pending, or flagged at the exit), per product. This is the second witness for a cart:
+        the trolley camera and the rack camera should roughly agree.
+
+        A unit the camera could not give to one person (several tied for first place) counts
+        only as its share, and the total is rounded down, so a tie makes the witness more
+        cautious, never more generous: two people who took one unit each and tied are each
+        credited with one unit, not with two."""
+        if not track_ids:
+            return {}
+        rows = conn.execute(
+            "SELECT l.sku_id, floor(sum(c.mine::numeric / c.total) + 0.000001)::int "
+            "FROM ledger_entry e "
+            "JOIN shelf_event s ON s.event_id = e.event_id JOIN lane l ON l.lane_id = s.lane_id "
+            "JOIN LATERAL (SELECT count(*) FILTER (WHERE track_id = ANY(%s)) AS mine, "
+            "count(*) AS total FROM entry_candidate WHERE entry_id = e.entry_id AND rank = 1) c "
+            "ON c.mine > 0 "
+            "WHERE e.state IN ('Pending', 'OpenCase') AND l.store_id = %s GROUP BY l.sku_id",
+            (list(track_ids), store_id),
+        ).fetchall()
+        return {sku_id: int(n) for sku_id, n in rows if n}
 
     def record_return(
         self,

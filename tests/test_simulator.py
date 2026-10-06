@@ -375,3 +375,137 @@ def test_cli_runs_with_a_desk(capsys, app_url, monkeypatch):
     )
     data = json.loads(capsys.readouterr().out)
     assert code == 0 and "desk_paid_after_check" in data and data["safety_failures"] == 0
+
+
+# ------------------------------------------------------------------ trolley carts
+
+
+def test_cart_noise_grows_from_perfect_to_harsh():
+    fields = ("cart_miss", "cart_confuse", "cart_unknown", "cart_unsure", "cart_count_error")
+    perfect, realistic, harsh = NoiseConfig.perfect(), NoiseConfig.realistic(), NoiseConfig.harsh()
+    for name in fields:
+        assert getattr(perfect, name) == 0 < getattr(realistic, name) < getattr(harsh, name)
+    assert perfect.cashier_accuracy == 1 > realistic.cashier_accuracy > harsh.cashier_accuracy
+
+
+@pytest.mark.parametrize("name", sorted(SCENARIOS))
+def test_with_carts_and_perfect_sensors_every_story_still_matches_the_truth(app_url, name):
+    result = run_day(app_url, 0, NoiseConfig.perfect(), visits=8, only=name, carts=True)
+    assert result.card.deviations() == [], name
+    assert result.card.carts_used and result.card.cashier_checks == 0
+
+
+def test_every_honest_bill_is_exactly_what_was_in_the_trolley(app_url):
+    card = run_day(
+        app_url, 3, NoiseConfig.perfect(), visits=20, only="honest_basket", carts=True
+    ).card
+    assert card.carts_paid > 0 and card.bills_exact == card.carts_paid
+    assert card.overbilled_units == card.underbilled_units == 0
+
+
+def test_a_busy_day_with_carts_and_a_desk_is_exact(app_url):
+    card = run_day(app_url, 20, NoiseConfig.perfect(), visits=70, desk=True, carts=True).card
+    assert card.deviations() == []
+    assert card.carts_paid > 10 and card.unpaid_groups > 0
+
+
+def test_with_carts_a_run_repeats_exactly(app_url):
+    noise = NoiseConfig.realistic()
+    a = run_day(app_url, 6, noise, visits=25, carts=True)
+    b = run_day(app_url, 6, noise, visits=25, carts=True)
+    assert a.log == b.log
+
+
+def test_a_careful_cashier_stops_every_camera_mistake_from_overcharging(app_url):
+    camera_errors = NoiseConfig(
+        cart_confuse=0.2,
+        cart_unknown=0.1,
+        cart_unsure=0.2,
+        cart_count_error=0.3,
+        cashier_accuracy=1.0,
+    )
+    for seed in (60, 61):
+        card = run_day(app_url, seed, camera_errors, visits=40, carts=True).card
+        assert card.invariant_failures == []
+        assert card.cashier_checks > 0 and card.cashier_blind == 0
+        assert card.overbilled_units == 0 and card.underbilled_units == 0
+
+
+def test_a_trolley_camera_that_misses_units_leaves_them_for_the_exit_line(app_url):
+    card = run_day(app_url, 62, NoiseConfig(cart_miss=0.5), visits=40, carts=True).card
+    assert card.invariant_failures == []
+    assert card.underbilled_units > 0 and card.overbilled_units == 0
+    assert card.missed_at_exit == 0  # every short bill was flagged when the person left
+
+
+def test_a_cashier_who_taps_without_looking_can_overcharge_and_the_run_shows_it(app_url):
+    careless = NoiseConfig(cart_confuse=0.6, cashier_accuracy=0.0)
+    card = run_day(app_url, 63, careless, visits=40, carts=True).card
+    assert card.cashier_blind > 0 and card.overbilled_units > 0
+    assert card.invariant_failures == []  # still never charged for an unchecked line
+
+
+def test_safety_rules_hold_with_carts_under_very_bad_sensors(app_url):
+    worst = dataclasses.replace(NoiseConfig.harsh(), cart_miss=0.4, cart_confuse=0.3)
+    for seed in (30, 31):
+        card = run_day(app_url, seed, worst, visits=50, carts=True, desk=seed == 31).card
+        assert card.invariant_failures == []
+
+
+def test_the_referee_notices_a_bill_that_differs_from_its_cart(app_url):
+    store = Store(app_url)
+    plan = plan_day(9, store.names, 12, only="honest_basket", day_seconds=3600.0)
+    engine = Engine(store, NoiseConfig.perfect(), 9, close_at=4000.0, app_url=app_url, carts=True)
+    engine.run(plan)
+    with store.connect() as conn:
+        conn.execute(
+            "UPDATE pos_line SET quantity = quantity + 1 WHERE pos_line_id = ("
+            "SELECT pl.pos_line_id FROM pos_line pl JOIN pos_bill pb ON pb.bill_id = pl.bill_id "
+            "WHERE pb.store_id = %s LIMIT 1)",
+            (store.store_id,),
+        )
+    card = score(engine, engine.audit())
+    assert any("differ from their bill" in f for f in card.invariant_failures)
+
+
+def test_the_referee_notices_a_cart_left_open(app_url):
+    store = Store(app_url)
+    plan = plan_day(10, store.names, 6, only="honest_basket", day_seconds=3600.0)
+    engine = Engine(store, NoiseConfig.perfect(), 10, close_at=4000.0, app_url=app_url, carts=True)
+    engine.run(plan)
+    engine.cartsvc.open_cart(engine.cashier, store.store_id, 9999)
+    card = score(engine, engine.audit())
+    assert any("left open" in f for f in card.invariant_failures)
+
+
+def test_deviations_name_the_trolley_problems():
+    card = Scorecard(
+        carts_used=True, carts_paid=4, bills_exact=2, overbilled_units=1, underbilled_units=2
+    )
+    assert "bills exact=2/4 over=1 under=2" in " | ".join(card.deviations())
+    card = Scorecard(carts_used=True, carts_paid=1, bills_exact=1, carts_not_billed=2)
+    assert "2 cart(s) ended with nothing to bill" in " | ".join(card.deviations())
+    assert Scorecard(carts_used=False, carts_paid=0, bills_exact=5).deviations() == []
+
+
+def test_cli_runs_with_carts(capsys, app_url, monkeypatch):
+    monkeypatch.setenv("APP_DATABASE_URL", app_url)
+    code = cli.main(
+        ["run", "--days", "1", "--visits", "10", "--noise", "perfect", "--carts", "--json"]
+    )
+    data = json.loads(capsys.readouterr().out)
+    assert code == 0 and data["safety_failures"] == 0
+    assert data["bills_exact"] == 1.0 and data["overbilled_units"] == 0
+    assert "carts_paid" in data and "cashier_checks" in data
+
+
+def test_billing_a_unit_the_person_really_holds_is_not_an_overcharge(app_url):
+    """A hidden unit is in the pocket, not in the trolley. A camera that counts one too many
+    happens to bill it. The bill then differs from the visible trolley, but the customer is not
+    overcharged: they did take that unit."""
+    card = run_day(
+        app_url, 3, NoiseConfig(cart_count_error=1.0), visits=10, only="partial_hide", carts=True
+    ).card
+    assert card.carts_paid == 10 and card.overbilled_units == 0
+    assert card.bills_exact < card.carts_paid
+    assert card.invariant_failures == []

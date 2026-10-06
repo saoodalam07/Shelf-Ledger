@@ -24,6 +24,7 @@ EXPECTED_TABLES = {
     "event_nonce",
     "stock_movement",
     "stock_audit",
+    "cart_track",
 }
 
 

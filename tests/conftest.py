@@ -194,7 +194,7 @@ def make_sku(migrated, owner_url):
                 "INSERT INTO sku (barcode, name, price) VALUES (%s, %s, %s) RETURNING sku_id",
                 (barcode, name, price),
             ).fetchone()[0]
-        return SimpleNamespace(sku_id=sku_id, name=name)
+        return SimpleNamespace(sku_id=sku_id, name=name, barcode=barcode, price=price)
 
     return _make
 

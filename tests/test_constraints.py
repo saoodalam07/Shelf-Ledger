@@ -123,19 +123,22 @@ def test_case_confirmed_with_decision_is_accepted(owner_conn):
 
 
 def test_only_one_live_cart_per_trolley(owner_conn):
-    owner_conn.execute("INSERT INTO trolley_cart (trolley_no) VALUES (1)")
+    owner_conn.execute("INSERT INTO trolley_cart (store_id, trolley_no) VALUES ('s', 1)")
     with pytest.raises(errors.UniqueViolation):
-        owner_conn.execute("INSERT INTO trolley_cart (trolley_no) VALUES (1)")
+        owner_conn.execute("INSERT INTO trolley_cart (store_id, trolley_no) VALUES ('s', 1)")
 
 
 def test_trolley_can_be_reused_after_cart_closed(owner_conn):
-    owner_conn.execute("INSERT INTO trolley_cart (trolley_no, state) VALUES (1, 'Closed')")
-    owner_conn.execute("INSERT INTO trolley_cart (trolley_no) VALUES (1)")
+    owner_conn.execute(
+        "INSERT INTO trolley_cart (store_id, trolley_no, state, closed_at, close_reason) "
+        "VALUES ('s', 1, 'Closed', now(), 'test')"
+    )
+    owner_conn.execute("INSERT INTO trolley_cart (store_id, trolley_no) VALUES ('s', 1)")
 
 
 def test_cart_line_rejects_invalid_class(owner_conn):
     cart_id = owner_conn.execute(
-        "INSERT INTO trolley_cart (trolley_no) VALUES (2) RETURNING cart_id"
+        "INSERT INTO trolley_cart (store_id, trolley_no) VALUES ('s', 2) RETURNING cart_id"
     ).fetchone()[0]
     sku_id = _sku(owner_conn)
     with pytest.raises(errors.CheckViolation):
@@ -148,7 +151,8 @@ def test_cart_line_rejects_invalid_class(owner_conn):
 
 def _cart(conn, trolley_no):
     return conn.execute(
-        "INSERT INTO trolley_cart (trolley_no) VALUES (%s) RETURNING cart_id", (trolley_no,)
+        "INSERT INTO trolley_cart (store_id, trolley_no) VALUES ('s', %s) RETURNING cart_id",
+        (trolley_no,),
     ).fetchone()[0]
 
 
@@ -184,7 +188,7 @@ def test_cart_line_unknown_class_cannot_carry_a_sku(owner_conn):
 
 def test_cart_line_confidence_must_be_between_zero_and_one(owner_conn):
     cart_id = owner_conn.execute(
-        "INSERT INTO trolley_cart (trolley_no) VALUES (4) RETURNING cart_id"
+        "INSERT INTO trolley_cart (store_id, trolley_no) VALUES ('s', 4) RETURNING cart_id"
     ).fetchone()[0]
     sku_id = _sku(owner_conn)
     with pytest.raises(errors.CheckViolation):

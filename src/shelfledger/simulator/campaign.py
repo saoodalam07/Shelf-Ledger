@@ -27,12 +27,13 @@ def run_day(
     visits: int = 60,
     only: str | None = None,
     desk: bool = False,
+    carts: bool = False,
 ) -> DayResult:
     """One simulated day in a brand-new fake store."""
     store = Store(app_url)
     plan = plan_day(seed, store.names, visits, only=only, day_seconds=DAY_SECONDS)
     close = max([DAY_SECONDS] + [v.exit_at + 60.0 for v in plan])
-    engine = Engine(store, noise, seed, close_at=close, app_url=app_url, desk=desk)
+    engine = Engine(store, noise, seed, close_at=close, app_url=app_url, desk=desk, carts=carts)
     engine.run(plan)
     report = engine.audit()
     return DayResult(seed, score(engine, report), engine.trace.log)
@@ -89,8 +90,10 @@ def run_campaign(
     visits: int = 60,
     only: str | None = None,
     desk: bool = False,
+    carts: bool = False,
 ) -> Summary:
     cards = [
-        run_day(app_url, seed, noise, visits=visits, only=only, desk=desk).card for seed in seeds
+        run_day(app_url, seed, noise, visits=visits, only=only, desk=desk, carts=carts).card
+        for seed in seeds
     ]
     return Summary(len(cards), cards)
