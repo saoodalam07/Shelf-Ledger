@@ -19,7 +19,7 @@ from shelfledger.alerts import AlertState, ShelfAlertService
 from shelfledger.carts import CartConflict, CartService, EmptyCart, NeedsCheck
 from shelfledger.cases import CaseService, CaseState, Outcome
 from shelfledger.identity import IdentityService, connect_with
-from shelfledger.ledger import Candidate, LedgerService, LedgerSettings
+from shelfledger.ledger import Candidate, InvalidEvent, LedgerService, LedgerSettings
 from shelfledger.simulator.clock import SimClock
 from shelfledger.simulator.model import (
     CATALOG,
@@ -70,6 +70,8 @@ class RunTrace:
     alerts_escalated: int = 0  # went to the manager (not found, or not dealt with in time)
     alerts_closed: int = 0  # the manager closed it
     phantoms: int = 0  # camera reports of misplaced items that were never there
+    handoffs: int = 0  # lost tracks the tracker tied back to the right person
+    wrong_handoffs: int = 0  # lost tracks tied to the wrong person
     fix_seconds: list[float] = field(default_factory=list)  # first sighting to the item moved back
     alerts_left: int = 0  # still live after closing time
     units_moved: int = 0  # units staff really carried back to their own rack
@@ -134,6 +136,8 @@ class Engine:
         self.store = store
         self.noise = noise
         self.rng = random.Random(f"{seed}:noise")
+        # handoffs get their own dice, so switching them on changes nothing else in the day
+        self._handoff_rng = random.Random(f"{seed}:handoff")
         self.close_at = close_at
         self.staff_round = staff_round
         self.clock = SimClock()
@@ -227,7 +231,30 @@ class Engine:
     def _split(self, visit: Visit, at: float) -> None:
         """The tracker loses this person and starts a fresh anonymous track."""
         new_track = self.ledger.open_track(self.store.store_id, self.clock.now)
+        old_track = self._tracks[visit.visit_id][-1]
         self._tracks[visit.visit_id].append(new_track)
+        if not self.noise.handoff or self._handoff_rng.random() >= self.noise.handoff:
+            return  # the tracker did not recognise the person: the old track is simply lost
+        if self.noise.handoff_wrong and self._handoff_rng.random() < self.noise.handoff_wrong:
+            # it recognised the wrong person: the lost track is tied to someone else's track
+            others = sorted(
+                vid
+                for vid, tracks in self._tracks.items()
+                if vid != visit.visit_id
+                and self.outcomes[vid].visit.key != visit.key
+                and not self.outcomes[vid].exited
+            )
+            if not others:
+                return
+            target = self._tracks[self._handoff_rng.choice(others)][-1]
+            try:
+                self.ledger.hand_off(old_track, target, self.clock.now)
+                self.trace.wrong_handoffs += 1
+            except InvalidEvent:
+                pass  # the database refused the nonsense link
+            return
+        self.ledger.hand_off(old_track, new_track, self.clock.now)
+        self.trace.handoffs += 1
 
     def _act(self, visit: Visit, step, at: float) -> None:
         out = self.outcomes[visit.visit_id]

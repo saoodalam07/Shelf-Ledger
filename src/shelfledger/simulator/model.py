@@ -97,6 +97,8 @@ class NoiseConfig:
     camera_delay_s: float = 2.0  # seconds between the change and the camera's report
     count_error: float = 0.0  # the camera reports a count that is one unit wrong
     track_split: float = 0.0  # the tracker loses a person and starts a new anonymous track
+    handoff: float = 0.0  # after losing a person the tracker recognises them and says so
+    handoff_wrong: float = 0.0  # ...but links the lost track to a different person instead
     bill_link: float = 1.0  # the counter links a person's earlier tracks to the bill
     putback_detect: float = 1.0  # a put-back is linked to the person who did it
     misplace_detect: float = 1.0  # a unit left on the wrong rack is recognised as such
@@ -129,6 +131,8 @@ class NoiseConfig:
             camera_miss=0.03,
             count_error=0.01,
             track_split=0.05,
+            handoff=0.7,
+            handoff_wrong=0.02,
             bill_link=0.9,
             putback_detect=0.9,
             misplace_detect=0.85,
@@ -150,6 +154,8 @@ class NoiseConfig:
             camera_miss=0.1,
             count_error=0.05,
             track_split=0.15,
+            handoff=0.4,
+            handoff_wrong=0.05,
             bill_link=0.7,
             putback_detect=0.7,
             misplace_detect=0.6,

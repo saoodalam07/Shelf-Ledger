@@ -5,11 +5,12 @@ stock ledger that links unbilled shelf removals to a checkout (M3). Requirements
 (`docs/`). Alerts always say "review needed"; nothing ever charges or accuses a customer
 automatically.
 
-**Status: Task 8 (wrong-rack alerts, M2) done.** On top of the foundation, identity, ledger, case
-service, simulator, trolley cart service and safer put-back handling, a product found on the wrong
-rack now opens a shelf alert for floor staff: what to move and where. Staff move it back, say they
-cannot find it, or the manager closes it. No camera, tracker or AI model yet: they report to these
-services through the simulator for now.
+**Status: Task 9 (track handoff: fewer thefts slip past the exit) done.** On top of the
+foundation, identity, ledger, case service, simulator, trolley cart service, safer put-back
+handling and wrong-rack alerts, the tracker can now say "this new track is the same visit as that
+lost one". Units taken before the tracker lost a person then still reach the exit check, the bill
+and the put-back. No camera, tracker or AI model yet: they report to these services through the
+simulator for now.
 
 ## Layout
 
@@ -160,6 +161,26 @@ Every doubtful rise is written to the audit log (`ledger.ambiguous`, with the re
 settled unit records that the rack count did it. `LedgerSettings(rise_confirm=False)` turns this
 off, so only the camera's own put-back counts. A unit left on the wrong rack is still handled by
 the misplaced flow, and staff still return it.
+
+### Track handoff
+
+Trackers sometimes lose a person and start a fresh anonymous track a few seconds later. Units
+taken on the lost track would never reach the exit line, and a bill or a put-back on the new track
+would not find them. `hand_off(old_track, new_track, ts)` records that the new track continues the
+old one. It holds two random track IDs and a time: no name, no face, no link across visits.
+
+Once linked, the whole visit counts as one person for the exit review, for a bill, for a camera
+put-back, for the rack-count put-back and for the cart's second witness. Nothing else changes: the
+tie rules, "review needed" wording and the rule that units wait while another candidate is still
+in the shop all work on the visit as a whole.
+
+The database keeps the rules whoever asks: a track continues at most one other and is continued by
+at most one; both tracks are in one store; the new one is not older; a person who already left
+through the exit does not continue; chains never loop; handoffs are append-only (the app can add
+and read them, never change or delete; only purging a track removes its handoff).
+
+Only call `hand_off` when the tracker is sure. A wrong handoff can put a review on the wrong
+person, which a security reviewer then checks; the simulator counts these (`handoffs_wrong`).
 
 ## Case service
 
@@ -429,6 +450,27 @@ No real taker was lost to it (harsh recall is unchanged at 86.0%). In a check of
 every put-back settled by a rack count went to the person who really put the item back. Cases where several people stood close, or a restock happened, stay open
 for a person, as designed. What remains is mostly the camera missing a pick, the tracker losing a
 person, or two people tied.
+
+**Where thefts still slip through, and the track handoff** (8 days, 80 stories per day, trolley
+carts, security desk and alerts on, same seeds and same noise both times; `sweep handoff ...`).
+Switching one sensor's mistakes off at a time showed that the tracker losing people was the
+biggest single cause of misses (realistic recall 95.4% to 97.9% with no lost tracks); camera
+misses, miscounts and tracker confusion each moved it far less. So the ledger now follows a
+visit across lost tracks:
+
+| Noise | Handoff | Recall | Precision | False alarm rate | Units found only by the late sweep |
+| --- | --- | --- | --- | --- | --- |
+| realistic | tracker never recognises | 95.4% | 87.9% | 4.1% | 36 |
+| realistic | recognises 70%, wrong 2% | 96.9% | 87.2% | 4.5% | 14 |
+| harsh | tracker never recognises | 84.0% | 70.6% | 10.9% | 135 |
+| harsh | recognises 40%, wrong 5% | 86.7% | 70.5% | 12.8% | 94 |
+
+More thefts are caught at the exit (where a guard can still stop them) instead of hours later,
+at the cost of slightly more reviews of honest people (they are checked and cleared at the desk).
+The recognition rates are assumptions, not measurements: a real tracker's rate has to be measured
+on real video. No safety failures in any run. A found bug on the way: if only the new track were
+linked to the bill, the old track's units were reviewed at the exit even though the person had
+paid; the bill, put-backs and rack count now follow the whole visit, and tests cover each.
 
 ## Rules
 

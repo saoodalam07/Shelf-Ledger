@@ -514,6 +514,51 @@ class LedgerService:
             (store_id, ts, ts),
         )
 
+    @staticmethod
+    def _with_earlier_tracks(conn: psycopg.Connection, track_ids: Sequence[UUID]) -> list[UUID]:
+        """These tracks plus every earlier track of the same visit (the tracker lost the person
+        and picked them up again; see `hand_off`)."""
+        rows = conn.execute(
+            "WITH RECURSIVE chain(track_id) AS ("
+            "SELECT unnest(%s::uuid[]) "
+            "UNION SELECT h.old_track_id FROM track_handoff h JOIN chain c "
+            "ON h.new_track_id = c.track_id) SELECT track_id FROM chain",
+            (list(track_ids),),
+        ).fetchall()
+        return [r[0] for r in rows]
+
+    def hand_off(self, old_track_id: UUID, new_track_id: UUID, ts: datetime) -> None:
+        """The tracker lost a person and picked them up again: `new_track_id` is the same visit
+        as `old_track_id`. Units taken on the old track then count for the new one at the exit.
+
+        Only call this when the tracker is sure. A wrong handoff can put a review on the wrong
+        person, which a security reviewer then checks, so a doubtful match must be left out.
+        Both tracks must be in one store, the new one must not be older, the old one must not
+        have left through the exit, and a track continues at most one other."""
+        _aware(ts)
+        if old_track_id == new_track_id:
+            raise InvalidEvent("A track cannot continue itself.")
+        with self._connect() as conn:
+            found = conn.execute(
+                "SELECT count(*) FROM person_track WHERE track_id IN (%s, %s)",
+                (old_track_id, new_track_id),
+            ).fetchone()[0]
+            if found != 2:
+                raise UnknownReference("Track not found.")
+            try:
+                with conn.transaction():
+                    conn.execute(
+                        "INSERT INTO track_handoff (old_track_id, new_track_id, linked_at) "
+                        "VALUES (%s, %s, %s)",
+                        (old_track_id, new_track_id, ts),
+                    )
+            except (
+                psycopg.errors.CheckViolation,
+                psycopg.errors.UniqueViolation,
+                psycopg.errors.RestrictViolation,
+            ) as exc:
+                raise InvalidEvent(f"Cannot link these tracks: {exc.diag.message_primary}") from exc
+
     def ingest_shelf_event(
         self,
         lane_id: UUID,
@@ -638,7 +683,8 @@ class LedgerService:
         if any(c.score > person.score * self._s.rise_dominance for c, rank in ranked if rank > 1):
             return doubt("someone else stood nearly as close")
         # The camera may already have returned this very put-back: that unit is not returned twice.
-        agreed = self._pair_recent_returns(conn, lane_id, person.track_id, rise, _CAMERA_REF)
+        visit_tracks = self._with_earlier_tracks(conn, [person.track_id])
+        agreed = self._pair_recent_returns(conn, lane_id, visit_tracks, rise, _CAMERA_REF)
         rise -= len(agreed)
         if rise <= 0:
             return []
@@ -646,9 +692,9 @@ class LedgerService:
             "SELECT e.entry_id FROM ledger_entry e JOIN shelf_event s ON s.event_id = e.event_id "
             "WHERE e.state = 'Pending' AND s.lane_id = %s AND "
             "(SELECT array_agg(c.track_id) FROM entry_candidate c "
-            " WHERE c.entry_id = e.entry_id AND c.rank = 1) = ARRAY[%s::uuid] "
+            " WHERE c.entry_id = e.entry_id AND c.rank = 1) <@ %s::uuid[] "
             "ORDER BY s.ts, s.seq, e.unit_no LIMIT %s FOR UPDATE OF e SKIP LOCKED",
-            (lane_id, person.track_id, rise),
+            (lane_id, visit_tracks, rise),
         ).fetchall()
         return self._move(
             conn,
@@ -830,6 +876,8 @@ class LedgerService:
             raise UnknownReference("A product or cart on the bill does not exist.") from None
         cleared = shortfall = 0
         if track_ids:
+            # the bill belongs to the whole visit, including tracks the tracker lost on the way
+            track_ids = self._with_earlier_tracks(conn, track_ids)
             for sku_id, qty in totals.items():
                 result = self._clear(
                     conn, store_id, sku_id, qty, track_ids, f"bill:{bill_id}", now, ip
@@ -849,11 +897,12 @@ class LedgerService:
         self,
         conn: psycopg.Connection,
         lane_id: UUID,
-        track_id: UUID,
+        track_ids: Sequence[UUID],
         quantity: int,
         ref_prefix: str,
     ) -> list[UUID]:
-        """Units the other witness returned a moment ago for this same person and lane. They are
+        """Units the other witness returned a moment ago for this same person (all their tracks)
+        and lane. They are
         marked as agreed with, so one put-back settles one unit however many reports it causes."""
         since = self._clock() - timedelta(seconds=self._s.pair_window_seconds)
         rows = conn.execute(
@@ -861,9 +910,9 @@ class LedgerService:
             "WHERE e.state = 'Returned' AND s.lane_id = %s AND e.resolved_at >= %s "
             "AND e.resolution_ref LIKE %s AND e.resolution_ref NOT LIKE %s "
             "AND (SELECT array_agg(c.track_id) FROM entry_candidate c "
-            "     WHERE c.entry_id = e.entry_id AND c.rank = 1) = ARRAY[%s::uuid] "
+            "     WHERE c.entry_id = e.entry_id AND c.rank = 1) <@ %s::uuid[] "
             "ORDER BY e.resolved_at, e.entry_id LIMIT %s FOR UPDATE OF e SKIP LOCKED",
-            (lane_id, since, ref_prefix + "%", "%" + _PAIRED, track_id, quantity),
+            (lane_id, since, ref_prefix + "%", "%" + _PAIRED, list(track_ids), quantity),
         ).fetchall()
         ids = [row[0] for row in rows]
         if ids:
@@ -888,6 +937,7 @@ class LedgerService:
         credited with one unit, not with two."""
         if not track_ids:
             return {}
+        track_ids = LedgerService._with_earlier_tracks(conn, track_ids)
         rows = conn.execute(
             "SELECT l.sku_id, floor(sum(c.mine::numeric / c.total) + 0.000001)::int "
             "FROM ledger_entry e "
@@ -918,13 +968,14 @@ class LedgerService:
             store_id, sku_id, _ = self._lane(conn, lane_id)
             states = [S.PENDING, S.MISPLACED] if track_id else [S.MISPLACED]
             agreed: list[UUID] = []
-            if track_id:
+            visit_tracks = self._with_earlier_tracks(conn, [track_id]) if track_id else None
+            if visit_tracks:
                 if ref == "returned to rack":
                     ref = _CAMERA_REF
                 # the rack count may already have settled this very put-back
-                agreed = self._pair_recent_returns(conn, lane_id, track_id, qty, _RISE_REF)
+                agreed = self._pair_recent_returns(conn, lane_id, visit_tracks, qty, _RISE_REF)
                 qty -= len(agreed)
-            ids = self._lane_entries(conn, lane_id, qty, track_id, states) if qty else []
+            ids = self._lane_entries(conn, lane_id, qty, visit_tracks, states) if qty else []
             moved = self._move(conn, ids, S.RETURNED, from_states=states, ref=ref, now=now, ip=ip)
             return agreed + moved
 
@@ -933,25 +984,25 @@ class LedgerService:
         conn: psycopg.Connection,
         lane_id: UUID,
         quantity: int,
-        track_id: UUID | None,
+        track_ids: Sequence[UUID] | None,
         states: Sequence[S],
     ) -> list[UUID]:
         track_filter = (
             "AND EXISTS (SELECT 1 FROM entry_candidate c "
-            "WHERE c.entry_id = e.entry_id AND c.track_id = %s)"
-            if track_id
+            "WHERE c.entry_id = e.entry_id AND c.track_id = ANY(%s))"
+            if track_ids
             else ""
         )
         rank_order = (
             "(SELECT min(c.rank) FROM entry_candidate c "
-            "WHERE c.entry_id = e.entry_id AND c.track_id = %s), "
-            if track_id
+            "WHERE c.entry_id = e.entry_id AND c.track_id = ANY(%s)), "
+            if track_ids
             else ""
         )
         params: list = [[s.value for s in states], lane_id]
-        if track_id:
-            params.append(track_id)
-            params.append(track_id)
+        if track_ids:
+            params.append(list(track_ids))
+            params.append(list(track_ids))
         params.append(quantity)
         rows = conn.execute(
             "SELECT e.entry_id FROM ledger_entry e "
@@ -987,7 +1038,8 @@ class LedgerService:
                 raise InvalidEvent("That lane belongs to another store.")
             if lane_sku == sku_id:
                 raise InvalidEvent("The product belongs on that lane, so it is not misplaced.")
-            ids = self._pending_for(conn, store_id, sku_id, qty, [track_id] if track_id else None)
+            visit_tracks = self._with_earlier_tracks(conn, [track_id]) if track_id else None
+            ids = self._pending_for(conn, store_id, sku_id, qty, visit_tracks)
             if not track_id:
                 total_pending = conn.execute(
                     "SELECT count(*) FROM ledger_entry e "
@@ -1175,6 +1227,7 @@ class LedgerService:
             )
             escalation = None
             if line == "exit" and direction == "outbound":
+                visit_tracks = self._with_earlier_tracks(conn, [track_id])
                 ids = [
                     r[0]
                     for r in conn.execute(
@@ -1182,18 +1235,18 @@ class LedgerService:
                         "JOIN shelf_event s ON s.event_id = e.event_id "
                         "JOIN lane l ON l.lane_id = s.lane_id "
                         "JOIN entry_candidate c ON c.entry_id = e.entry_id "
-                        "AND c.track_id = %s AND c.rank = 1 "
+                        "AND c.track_id = ANY(%s) AND c.rank = 1 "
                         "WHERE e.state = 'Pending' AND l.store_id = %s "
                         # A tie means the camera cannot tell the people apart. The unit waits
                         # until every tied person has left, so nobody is flagged for a unit
                         # that a person still inside the shop may yet pay for.
                         "AND NOT EXISTS (SELECT 1 FROM entry_candidate t "
-                        "WHERE t.entry_id = e.entry_id AND t.rank = 1 AND t.track_id <> %s "
+                        "WHERE t.entry_id = e.entry_id AND t.rank = 1 AND t.track_id <> ALL(%s) "
                         "AND NOT EXISTS (SELECT 1 FROM line_crossing x "
                         "WHERE x.track_id = t.track_id AND x.line = 'exit' "
                         "AND x.direction = 'outbound')) "
                         "ORDER BY s.ts, s.seq, e.unit_no",
-                        (track_id, store_id, track_id),
+                        (visit_tracks, store_id, visit_tracks),
                     ).fetchall()
                 ]
                 if ids:

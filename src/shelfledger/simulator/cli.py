@@ -78,6 +78,14 @@ def describe(summary: Summary) -> dict[str, float | int]:
         ),
         **(
             {
+                "handoffs_right": summary.total("handoffs"),
+                "handoffs_wrong": summary.total("wrong_handoffs"),
+            }
+            if any(card.handoffs or card.wrong_handoffs for card in summary.cards)
+            else {}
+        ),
+        **(
+            {
                 "desk_paid_after_check": desk("paid_after_check"),
                 "desk_false_alarms_cleared": desk("false_alarm"),
                 "desk_losses_confirmed": desk("loss_confirmed"),

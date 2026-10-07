@@ -65,6 +65,8 @@ class Scorecard:
     alerts_escalated: int = 0  # went to the manager
     alerts_closed: int = 0  # the manager closed it
     phantom_alerts: int = 0  # reports of misplaced items that were never there
+    handoffs: int = 0  # lost tracks tied back to the right person
+    wrong_handoffs: int = 0  # lost tracks tied to the wrong person
     alert_fix_seconds: float = 0.0  # total time from first sighting to the item moved back
     alerts_left: int = 0  # still live after closing time
 
@@ -260,6 +262,7 @@ def score(engine: Engine, report: AuditReport) -> Scorecard:
     card.alerts_opened, card.alerts_fixed = trace.alerts_opened, trace.alerts_fixed
     card.alerts_escalated, card.alerts_closed = trace.alerts_escalated, trace.alerts_closed
     card.phantom_alerts, card.alerts_left = trace.phantoms, trace.alerts_left
+    card.handoffs, card.wrong_handoffs = trace.handoffs, trace.wrong_handoffs
     card.alert_fix_seconds = sum(trace.fix_seconds)
     card.desk_outcomes = dict(engine.trace.desk_closed)
     card.desk_stuck = engine.trace.desk_stuck

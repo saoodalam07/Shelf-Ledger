@@ -33,6 +33,8 @@ def test_presets_get_noisier():
     assert perfect.camera_miss == 0 and perfect.tracker_separation == 1
     assert 0 < realistic.camera_miss < harsh.camera_miss
     assert harsh.tracker_separation < realistic.tracker_separation < perfect.tracker_separation
+    assert perfect.handoff == 0 < harsh.handoff < realistic.handoff
+    assert realistic.handoff_wrong < harsh.handoff_wrong
 
 
 # --------------------------------------------------------------------------- scripts
@@ -218,6 +220,38 @@ def test_lost_tracks_are_still_swept_into_review(app_url):
     )
     assert summary.invariant_failures == []
     assert summary.total("late_units") > 0  # units of lost tracks reach review through the sweep
+
+
+def test_a_tracker_that_recognises_lost_people_catches_walkouts_at_the_exit(app_url):
+    lost = NoiseConfig(track_split=1.0, bill_link=0.0)
+    found = dataclasses.replace(lost, handoff=1.0)
+    days = range(80, 83)
+    without = run_campaign(app_url, days, lost, visits=30, only="walkout")
+    with_handoff = run_campaign(app_url, days, found, visits=30, only="walkout")
+    assert without.invariant_failures == [] and with_handoff.invariant_failures == []
+    assert with_handoff.recall > without.recall
+    assert with_handoff.recall == 1.0 and with_handoff.total("late_units") == 0
+    assert with_handoff.total("handoffs") > 0 and without.total("handoffs") == 0
+
+
+def test_a_handoff_never_costs_an_honest_shopper_a_review(app_url):
+    noise = NoiseConfig(track_split=1.0, handoff=1.0, bill_link=0.0)
+    summary = run_campaign(app_url, range(84, 86), noise, visits=30, only="honest_basket")
+    assert summary.total("false_alarms") == 0 and summary.invariant_failures == []
+
+
+def test_a_wrong_handoff_is_counted_and_breaks_no_safety_rule(app_url):
+    noise = NoiseConfig(track_split=1.0, handoff=1.0, handoff_wrong=1.0)
+    summary = run_campaign(app_url, range(87, 89), noise, visits=30)
+    assert summary.total("wrong_handoffs") > 0
+    assert summary.invariant_failures == []
+
+
+def test_switching_handoffs_on_does_not_change_the_other_noise(app_url):
+    base = NoiseConfig.realistic()
+    off = run_day(app_url, 91, dataclasses.replace(base, handoff=0.0), visits=25)
+    on = run_day(app_url, 91, dataclasses.replace(base, handoff=0.7), visits=25)
+    assert off.card.unpaid_units == on.card.unpaid_units  # the same day was played
 
 
 # --------------------------------------------------------------------- the referee
