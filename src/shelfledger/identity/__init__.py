@@ -18,7 +18,13 @@ from shelfledger.identity.events import (
     generate_device_keypair,
     sign_event,
 )
-from shelfledger.identity.models import Actor, IdentitySettings, LoginResult
+from shelfledger.identity.models import (
+    Actor,
+    DeviceView,
+    IdentitySettings,
+    LoginResult,
+    UserView,
+)
 from shelfledger.identity.roles import ROLE_PERMISSIONS, Permission, Role, is_allowed
 from shelfledger.identity.service import IdentityService
 
@@ -27,6 +33,7 @@ __all__ = [
     "Actor",
     "AuthenticationFailed",
     "Conflict",
+    "DeviceView",
     "EventRejected",
     "IdentityError",
     "IdentityService",
@@ -40,6 +47,7 @@ __all__ = [
     "Role",
     "SessionInvalid",
     "SignedEvent",
+    "UserView",
     "VerifiedEvent",
     "connect_with",
     "generate_device_keypair",

@@ -42,6 +42,18 @@ class DeviceIn(_In):
         return value
 
 
+@router.get("/users")
+def list_users(actor: ActorDep, request: Request, services: ServicesDep):
+    """The users of your own store."""
+    return reply(services.identity.list_users(actor, ip=client_ip(request)))
+
+
+@router.get("/devices")
+def list_devices(actor: ActorDep, request: Request, services: ServicesDep):
+    """The cameras and sensors of your own store."""
+    return reply(services.identity.list_devices(actor, ip=client_ip(request)))
+
+
 @router.post("/users", status_code=201)
 def create_user(body: UserIn, actor: ActorDep, request: Request, services: ServicesDep):
     """Add a user to your own store."""

@@ -12,7 +12,17 @@ from shelfledger.api.common import Services
 from shelfledger.api.errors import install_error_handlers
 from shelfledger.api.limits import RateLimiter
 from shelfledger.api.middleware import SafetyMiddleware
-from shelfledger.api.routes import admin, alerts, auth, carts, cases, devices, health, stock
+from shelfledger.api.routes import (
+    admin,
+    alerts,
+    auth,
+    carts,
+    cases,
+    devices,
+    health,
+    stock,
+    ui,
+)
 from shelfledger.api.settings import ApiSettings
 from shelfledger.carts import CartService
 from shelfledger.cases import CaseService
@@ -74,6 +84,6 @@ def create_app(
             max_age=600,
         )
     app.add_middleware(SafetyMiddleware, settings=settings)
-    for module in (health, auth, carts, cases, alerts, stock, admin, devices):
+    for module in (health, auth, carts, cases, alerts, stock, admin, devices, ui):
         app.include_router(module.router)
     return app

@@ -59,6 +59,8 @@ ROUTES = [
         {"username": "someone-new", "password": "a long passphrase 77", "role": "cashier"},
         ADMIN,
     ),
+    ("GET", "/v1/admin/users", None, ADMIN),
+    ("GET", "/v1/admin/devices", None, ADMIN),
     ("POST", f"/v1/admin/users/{ANY}/deactivate", None, ADMIN),
     ("POST", f"/v1/admin/users/{ANY}/role", {"role": "cashier"}, ADMIN),
     (

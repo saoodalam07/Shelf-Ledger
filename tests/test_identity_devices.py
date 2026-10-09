@@ -368,3 +368,32 @@ def test_an_admin_cannot_revoke_a_device_of_another_store(service, admin, make_u
     with pytest.raises(PermissionDenied):
         service.revoke_device(admin, device_id)
     service.revoke_device(other, device_id)
+
+
+def test_admin_lists_devices_of_their_own_store_without_keys(service, admin, make_user, login):
+    other = login(make_user("admin", store_id=f"other-{uuid.uuid4().hex[:8]}")).actor
+    _, public = generate_device_keypair()
+    mine = service.register_device(
+        admin,
+        name=f"cam-{uuid.uuid4().hex[:8]}",
+        device_type="camera",
+        public_key=public,
+        store_id=admin.store_id,
+    )
+    theirs = service.register_device(
+        other,
+        name=f"cam-{uuid.uuid4().hex[:8]}",
+        device_type="camera",
+        public_key=public,
+        store_id=other.store_id,
+    )
+    ids = {d.device_id for d in service.list_devices(admin)}
+    assert mine in ids and theirs not in ids
+    assert all(not hasattr(d, "public_key") for d in service.list_devices(admin))
+
+
+@pytest.mark.parametrize("role", ["cashier", "floor_staff", "manager", "reviewer", "ml_engineer"])
+def test_only_admin_lists_devices(service, make_user, login, role):
+    actor = login(make_user(role)).actor
+    with pytest.raises(PermissionDenied):
+        service.list_devices(actor)

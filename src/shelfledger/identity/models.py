@@ -33,3 +33,26 @@ class LoginResult:
     token: str  # shown once; only its SHA-256 hash is stored
     actor: Actor
     expires_at: datetime
+
+
+@dataclass(frozen=True)
+class UserView:
+    """A user as an admin sees them in a list. Never holds a password or its hash."""
+
+    user_id: UUID
+    username: str
+    role: Role
+    active: bool
+    created_at: datetime
+
+
+@dataclass(frozen=True)
+class DeviceView:
+    """A registered camera or sensor as an admin sees it. Never holds the key."""
+
+    device_id: UUID
+    name: str
+    device_type: str
+    status: str
+    certificate_expiry: datetime | None
+    created_at: datetime

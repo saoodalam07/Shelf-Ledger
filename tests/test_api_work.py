@@ -529,3 +529,76 @@ def test_an_admin_cannot_manage_a_user_of_another_store(client, sign_in):
     response = client.post(f"/v1/admin/users/{outsider.user.user_id}/deactivate", headers=admin)
     assert response.status_code in (403, 404)
     assert client.get("/v1/me", headers=outsider).status_code == 200
+
+
+# ------------------------------------------------------------------ admin lists (for the screens)
+
+
+def test_the_admin_sees_the_people_of_their_own_store_without_any_secret(
+    client, sign_in, make_user
+):
+    admin = sign_in("admin")
+    other = make_user("cashier", store_id=f"other-{uuid.uuid4().hex[:8]}")
+    mine = make_user("cashier")
+    people = client.get("/v1/admin/users", headers=admin)
+    assert people.status_code == 200
+    names = {p["username"] for p in people.json()}
+    assert mine.username in names and admin.user.username in names
+    assert other.username not in names
+    for person in people.json():
+        assert set(person) == {"user_id", "username", "role", "active", "created_at"}
+    assert "argon2" not in people.text and "password" not in people.text
+
+
+def test_a_stopped_person_shows_as_not_active(client, sign_in, make_user):
+    admin = sign_in("admin")
+    person = make_user("cashier")
+    row = next(
+        p
+        for p in client.get("/v1/admin/users", headers=admin).json()
+        if p["username"] == person.username
+    )
+    assert row["active"] is True
+    assert (
+        client.post(f"/v1/admin/users/{row['user_id']}/deactivate", headers=admin).status_code
+        == 204
+    )
+    row = next(
+        p
+        for p in client.get("/v1/admin/users", headers=admin).json()
+        if p["username"] == person.username
+    )
+    assert row["active"] is False
+
+
+def test_the_admin_sees_the_devices_of_their_own_store_without_the_key(
+    client, sign_in, make_device, store
+):
+    admin = sign_in("admin")
+    camera = make_device(admin=admin, name=f"lane-cam-{uuid.uuid4().hex[:6]}")
+    elsewhere = sign_in("admin", store_id=f"other-{uuid.uuid4().hex[:8]}")
+    foreign = make_device(admin=elsewhere, name=f"far-cam-{uuid.uuid4().hex[:6]}")
+    devices = client.get("/v1/admin/devices", headers=admin)
+    assert devices.status_code == 200
+    ids = {d["device_id"] for d in devices.json()}
+    assert str(camera.device_id) in ids and str(foreign.device_id) not in ids
+    for device in devices.json():
+        assert set(device) == {
+            "device_id",
+            "name",
+            "device_type",
+            "status",
+            "certificate_expiry",
+            "created_at",
+        }
+    assert "public_key" not in devices.text
+    client.post(f"/v1/admin/devices/{camera.device_id}/revoke", headers=admin)
+    again = client.get("/v1/admin/devices", headers=admin).json()
+    assert next(d for d in again if d["device_id"] == str(camera.device_id))["status"] == "revoked"
+
+
+def test_the_admin_lists_are_refused_to_everyone_else_and_audited(client, sign_in, audit_rows):
+    cashier = sign_in("cashier")
+    for path in ("/v1/admin/users", "/v1/admin/devices"):
+        assert client.get(path, headers=cashier).status_code == 403
+    assert audit_rows(user_id=cashier.user.user_id, action="permission.denied")

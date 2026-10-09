@@ -23,6 +23,11 @@ SECURITY_HEADERS = {
 }
 
 
+# A screen (the web app) sets its own cache and content-security rules; every other header below
+# is forced onto every answer.
+_ROUTE_MAY_SET = frozenset({"cache-control", "content-security-policy"})
+
+
 class _TooLarge(Exception):
     pass
 
@@ -55,6 +60,8 @@ class SafetyMiddleware:
                 started = True
                 out = MutableHeaders(scope=message)
                 for name, value in SECURITY_HEADERS.items():
+                    if name in _ROUTE_MAY_SET and name in out:
+                        continue
                     out[name] = value
                 out["x-request-id"] = request_id
             await send(message)

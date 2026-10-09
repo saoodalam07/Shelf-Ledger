@@ -5,8 +5,9 @@ stock ledger that links unbilled shelf removals to a checkout (M3). Requirements
 (`docs/`). Alerts always say "review needed"; nothing ever charges or accuses a customer
 automatically.
 
-**Status: Task 10 (HTTP API) done.** The services now have a front door: cashier, guard, reviewer,
-manager, staff and camera screens talk to them over HTTP. Sign-in and roles are checked on every
+**Status: Task 11 (web screens) done.** The HTTP API now has a browser front end at `/app/`: cashier,
+reviewer, manager, floor staff and admin screens, in English and Roman Urdu. Behind it, the API: cashier, guard, reviewer,
+manager, staff and camera routes talk to the services over HTTP. Sign-in and roles are checked on every
 route, errors are safe (no secrets, no echoed input), cameras send signed events, and every route
 is tested for allowed roles, denied roles, bad input and wording. No camera, tracker or AI model
 yet: they report through the simulator and the signed device door.
@@ -21,6 +22,7 @@ src/shelfledger/cases/      case service: look at a review case and close it
 src/shelfledger/carts/      cart service: the live bill of a trolley, from camera to payment
 src/shelfledger/alerts/     shelf alert service: a product on the wrong rack, and who moves it back
 src/shelfledger/api/        HTTP API (FastAPI): thin layer over the services above
+src/shelfledger/api/static/ web app (plain ES modules, no build step), served at /app/
 services/   reserved for the runnable service entry points (cart, shelf, ledger) in later tasks
 src/shelfledger/simulator/  fake store, people and sensors, plus the referee
 simulator/  reserved for recorded scenario files
@@ -496,7 +498,7 @@ unless `ApiSettings(docs_enabled=True)`. All paths are under `/v1` except `/heal
 | Stock | overview | manager, reviewer |
 | Stock | receive, write-off | manager |
 | Stock | restock, pull-back | floor staff, manager |
-| Admin | users create/deactivate/role, devices register/revoke | admin |
+| Admin | users list/create/deactivate/role, devices list/register/revoke | admin |
 
 The store always comes from the signed-in person, never from the URL. Someone of another store
 sees nothing of this one. Money is returned as text. Bad input is `422 invalid_request` and names
@@ -516,6 +518,36 @@ nothing.
 
 **Not yet:** a connection pool, an audit-read route, a POS route (OI-01), scheduled sweep and audit
 jobs (Task 14), MFA (Task 12).
+
+## Web app
+
+Open `/app/` (the root `/` redirects there). Plain HTML, CSS and ES modules: no build step, no
+framework, nothing loaded from another site. The files are served from memory by an exact-name
+allowlist (GET and HEAD only; no request path ever reaches the file system) with their own strict
+Content-Security-Policy: scripts, styles, images and calls only from the same origin, no inline
+code, no framing. All other security headers stay forced by the safety layer.
+
+Screens by role (the server still checks every call; the menu only hides what a person cannot use):
+
+| Role | Screens |
+|---|---|
+| cashier | trolleys: open, scan, confirm or fix camera lines, bill, record payment, close |
+| floor staff | alerts (put back, cannot find), racks (add to rack, pull back) |
+| manager | cases, alerts, stock, racks, trolleys (read only); write off stock after a confirmed loss |
+| reviewer | cases (start checking, decide with a reason), stock, racks |
+| admin | people (add, change role, stop access), devices (register, revoke) |
+
+Rules the code keeps: the token lives in `sessionStorage` only; every piece of text from the server
+goes in as text (no `innerHTML`, enforced by a test); reasons are asked in a dialog, never
+`window.prompt`; wording is always "review needed", never an accusation. English and Roman Urdu are
+switched with one button (stored in `localStorage` as `sl-lang`); a test keeps both dictionaries
+identical in keys and placeholders.
+
+Device keys: `from shelfledger.identity import generate_device_keypair` makes a pair; paste the
+43-character public key into "Add device" and keep the private key on the camera.
+
+Browser tests (27, real Chromium) run when Playwright is installed and skip otherwise:
+`pip install playwright`, then `CHROMIUM_PATH=/path/to/chromium pytest tests/test_ui_browser.py`.
 
 ## Rules
 

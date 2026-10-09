@@ -34,7 +34,13 @@ from shelfledger.identity.events import (
     VerifiedEvent,
     signing_input,
 )
-from shelfledger.identity.models import Actor, IdentitySettings, LoginResult
+from shelfledger.identity.models import (
+    Actor,
+    DeviceView,
+    IdentitySettings,
+    LoginResult,
+    UserView,
+)
 from shelfledger.identity.passwords import (
     burn_time,
     hash_password,
@@ -583,6 +589,44 @@ class IdentityService:
             audit.record(conn, action="password.change", object=who, user_id=actor.user_id, ip=ip)
 
     # ------------------------------------------------------------------ devices
+
+    def list_users(self, actor: Actor, *, ip: str | None = None) -> list[UserView]:
+        """The users of the admin's own store, newest first. No password data is ever read."""
+        self.authorize(
+            actor,
+            Permission.USER_MANAGE,
+            object=f"store:{actor.store_id}",
+            store_id=actor.store_id,
+            reason="list users",
+            ip=ip,
+            audit_allowed=False,
+        )
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT user_id, username, role, active, created_at FROM user_account "
+                "WHERE store_id = %s ORDER BY created_at DESC, username",
+                (actor.store_id,),
+            ).fetchall()
+        return [UserView(r[0], r[1], Role(r[2]), r[3], r[4]) for r in rows]
+
+    def list_devices(self, actor: Actor, *, ip: str | None = None) -> list[DeviceView]:
+        """The devices of the admin's own store, newest first. The public key is not returned."""
+        self.authorize(
+            actor,
+            Permission.DEVICE_MANAGE,
+            object=f"store:{actor.store_id}",
+            store_id=actor.store_id,
+            reason="list devices",
+            ip=ip,
+            audit_allowed=False,
+        )
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT device_id, name, device_type, status, certificate_expiry, created_at "
+                "FROM device_registry WHERE store_id = %s ORDER BY created_at DESC, name",
+                (actor.store_id,),
+            ).fetchall()
+        return [DeviceView(*r) for r in rows]
 
     def register_device(
         self,

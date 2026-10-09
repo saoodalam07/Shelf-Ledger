@@ -239,3 +239,32 @@ def test_new_password_must_meet_the_policy(service, make_user, login):
     with pytest.raises(PasswordPolicyError, match="username"):
         service.change_password(actor, user.password, f"my name is {user.username}!!")
     service.login(user.username, user.password)  # unchanged
+
+
+# ------------------------------------------------------------------------------- lists
+
+
+def test_admin_lists_only_users_of_their_own_store(service, admin, make_user):
+    mine = make_user("cashier")
+    theirs = make_user("cashier", store_id=f"other-{uuid.uuid4().hex[:8]}")
+    names = {u.username for u in service.list_users(admin)}
+    assert mine.username in names and theirs.username not in names
+
+
+def test_the_user_list_holds_no_password_data(service, admin):
+    rows = service.list_users(admin)
+    assert rows and all(not hasattr(u, "password_hash") for u in rows)
+    assert set(rows[0].__dataclass_fields__) == {
+        "user_id",
+        "username",
+        "role",
+        "active",
+        "created_at",
+    }
+
+
+@pytest.mark.parametrize("role", ["cashier", "floor_staff", "manager", "reviewer", "ml_engineer"])
+def test_only_admin_lists_users(service, make_user, login, role):
+    actor = login(make_user(role)).actor
+    with pytest.raises(PermissionDenied):
+        service.list_users(actor)
