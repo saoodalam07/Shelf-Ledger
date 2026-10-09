@@ -5,12 +5,11 @@ stock ledger that links unbilled shelf removals to a checkout (M3). Requirements
 (`docs/`). Alerts always say "review needed"; nothing ever charges or accuses a customer
 automatically.
 
-**Status: Task 9 (track handoff: fewer thefts slip past the exit) done.** On top of the
-foundation, identity, ledger, case service, simulator, trolley cart service, safer put-back
-handling and wrong-rack alerts, the tracker can now say "this new track is the same visit as that
-lost one". Units taken before the tracker lost a person then still reach the exit check, the bill
-and the put-back. No camera, tracker or AI model yet: they report to these services through the
-simulator for now.
+**Status: Task 10 (HTTP API) done.** The services now have a front door: cashier, guard, reviewer,
+manager, staff and camera screens talk to them over HTTP. Sign-in and roles are checked on every
+route, errors are safe (no secrets, no echoed input), cameras send signed events, and every route
+is tested for allowed roles, denied roles, bad input and wording. No camera, tracker or AI model
+yet: they report through the simulator and the signed device door.
 
 ## Layout
 
@@ -21,6 +20,7 @@ src/shelfledger/ledger/     ledger service: stock, entries, cases, daily audit
 src/shelfledger/cases/      case service: look at a review case and close it
 src/shelfledger/carts/      cart service: the live bill of a trolley, from camera to payment
 src/shelfledger/alerts/     shelf alert service: a product on the wrong rack, and who moves it back
+src/shelfledger/api/        HTTP API (FastAPI): thin layer over the services above
 services/   reserved for the runnable service entry points (cart, shelf, ledger) in later tasks
 src/shelfledger/simulator/  fake store, people and sensors, plus the referee
 simulator/  reserved for recorded scenario files
@@ -471,6 +471,51 @@ The recognition rates are assumptions, not measurements: a real tracker's rate h
 on real video. No safety failures in any run. A found bug on the way: if only the new track were
 linked to the bill, the old track's units were reviewed at the exit even though the person had
 paid; the bill, put-backs and rack count now follow the whole visit, and tests cover each.
+
+## HTTP API
+
+Run: `shelfledger-api` (needs `DATABASE_URL` for the `app_user` role). Interactive docs are off
+unless `ApiSettings(docs_enabled=True)`. All paths are under `/v1` except `/healthz` and
+`/readyz`.
+
+**Sign-in.** `POST /v1/auth/login` returns a bearer token (only its hash is stored; 8 h absolute,
+30 min idle; 5 wrong passwords lock the account). Send `Authorization: Bearer <token>`.
+`POST /v1/auth/logout`, `GET /v1/me`, `POST /v1/me/password` (ends every session).
+
+**Routes by role** (anything else is `403 forbidden`, audited; no token is `401`):
+
+| Area | Routes | Roles |
+|---|---|---|
+| Carts | list/get | cashier, manager |
+| Carts | open, close, scan, manual, bill, reopen, pay, line confirm/fix/quantity/remove | cashier |
+| Cases | list, get, review, resolve | manager, reviewer |
+| Alerts | list, get | floor staff, manager |
+| Alerts | moved-back, cannot-find | floor staff |
+| Alerts | close | manager |
+| Stock | lanes | floor staff, manager, reviewer |
+| Stock | overview | manager, reviewer |
+| Stock | receive, write-off | manager |
+| Stock | restock, pull-back | floor staff, manager |
+| Admin | users create/deactivate/role, devices register/revoke | admin |
+
+The store always comes from the signed-in person, never from the URL. Someone of another store
+sees nothing of this one. Money is returned as text. Bad input is `422 invalid_request` and names
+the field, never the value.
+
+**Cameras.** `POST /v1/device/events` with headers `X-Device-Id`, `X-Timestamp-Ms`, `X-Nonce`,
+`X-Signature` (Ed25519, base64url) and a JSON body whose `type` is one of `track_open`,
+`track_handoff`, `shelf_count`, `put_back`, `line_crossing`, `shelf_sighting`, `shelf_gone`,
+`cart_link_track`, `cart_add`, `cart_remove`. A device belongs to one store (migration 0008); an
+event naming a lane, track or trolley of another store is answered like an unknown item and
+audited as `event.out_of_scope`. A device with no store, or a sensor, is refused. Replays, stale
+or future timestamps, a changed body and revoked devices are refused with one safe answer.
+
+**Safety layer.** Request ID on every answer, security headers, body size limits (64 KB; 300 KB
+for devices), sign-in and per-device rate limits, CORS off by default, a safe `500` that names
+nothing.
+
+**Not yet:** a connection pool, an audit-read route, a POS route (OI-01), scheduled sweep and audit
+jobs (Task 14), MFA (Task 12).
 
 ## Rules
 

@@ -38,6 +38,8 @@ class VerifiedEvent:
     ts: datetime
     nonce: str
     payload: bytes
+    store_id: str | None = None  # the store the device belongs to (None: not assigned yet)
+    device_type: str | None = None
 
 
 def signing_input(device_id: UUID, ts_ms: int, nonce: str, payload: bytes) -> bytes:

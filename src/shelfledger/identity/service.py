@@ -592,8 +592,12 @@ class IdentityService:
         device_type: str,
         public_key: bytes,
         certificate_expiry: datetime | None = None,
+        store_id: str | None = None,
         ip: str | None = None,
     ) -> UUID:
+        """Add a device. Give its `store_id` so its events are accepted for that store only; a
+        device with no store is refused by the API. An admin registers devices for their own
+        store."""
         self.authorize(
             actor,
             Permission.DEVICE_MANAGE,
@@ -601,6 +605,16 @@ class IdentityService:
             ip=ip,
             audit_allowed=False,
         )
+        if store_id is not None:
+            self._valid_store(store_id)
+            self.authorize(
+                actor,
+                Permission.DEVICE_MANAGE,
+                object="device:new",
+                store_id=store_id,
+                ip=ip,
+                audit_allowed=False,
+            )
         if not isinstance(public_key, bytes) or len(public_key) != 32:
             raise InvalidInput("Device public key must be 32 bytes (Ed25519).")
         try:
@@ -613,8 +627,9 @@ class IdentityService:
             try:
                 device_id = conn.execute(
                     "INSERT INTO device_registry (device_type, name, public_key, "
-                    "certificate_expiry) VALUES (%s, %s, %s, %s) RETURNING device_id",
-                    (device_type, name.strip(), public_key, certificate_expiry),
+                    "certificate_expiry, store_id) VALUES (%s, %s, %s, %s, %s) "
+                    "RETURNING device_id",
+                    (device_type, name.strip(), public_key, certificate_expiry, store_id),
                 ).fetchone()[0]
             except psycopg.errors.UniqueViolation:
                 raise Conflict("A device with that name already exists.") from None
@@ -625,7 +640,7 @@ class IdentityService:
                 action="device.register",
                 object=f"device:{device_id}",
                 user_id=actor.user_id,
-                reason=f"type={device_type}",
+                reason=f"type={device_type} store={store_id}",
                 ip=ip,
             )
             return device_id
@@ -639,13 +654,24 @@ class IdentityService:
             audit_allowed=False,
         )
         with self._connect() as conn:
-            row = conn.execute(
-                "UPDATE device_registry SET status = 'revoked' WHERE device_id = %s "
-                "RETURNING device_id",
+            found = conn.execute(
+                "SELECT store_id FROM device_registry WHERE device_id = %s FOR UPDATE",
                 (device_id,),
             ).fetchone()
-            if row is None:
+            if found is None:
                 raise NotFound("Device not found.")
+            if found[0] is not None:  # an admin only revokes devices of their own store
+                self.authorize(
+                    actor,
+                    Permission.DEVICE_MANAGE,
+                    object=f"device:{device_id}",
+                    store_id=found[0],
+                    ip=ip,
+                    audit_allowed=False,
+                )
+            conn.execute(
+                "UPDATE device_registry SET status = 'revoked' WHERE device_id = %s", (device_id,)
+            )
             audit.record(
                 conn,
                 action="device.revoke",
@@ -682,13 +708,13 @@ class IdentityService:
                 reject("bad_format")
 
             row = conn.execute(
-                "SELECT status, public_key, certificate_expiry FROM device_registry "
-                "WHERE device_id = %s",
+                "SELECT status, public_key, certificate_expiry, store_id, device_type "
+                "FROM device_registry WHERE device_id = %s",
                 (event.device_id,),
             ).fetchone()
             if row is None or row[1] is None:
                 reject("unknown_device")
-            status, public_key, cert_expiry = row
+            status, public_key, cert_expiry, device_store, device_type = row
             if status == "revoked":
                 reject("device_revoked")
             if cert_expiry is not None and cert_expiry <= now:
@@ -718,6 +744,8 @@ class IdentityService:
                 ts=datetime.fromtimestamp(event.ts_ms / 1000, UTC),
                 nonce=event.nonce,
                 payload=event.payload,
+                store_id=device_store,
+                device_type=device_type,
             )
 
     # -------------------------------------------------------------- housekeeping

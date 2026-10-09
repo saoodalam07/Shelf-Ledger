@@ -21,7 +21,7 @@ import psycopg
 from shelfledger.identity import audit
 from shelfledger.identity.db import ConnectionFactory
 from shelfledger.identity.models import Actor
-from shelfledger.identity.roles import Permission
+from shelfledger.identity.roles import Permission, is_allowed
 from shelfledger.identity.service import IdentityService
 from shelfledger.ledger import calc
 from shelfledger.ledger.errors import InsufficientStock, InvalidEvent, UnknownReference
@@ -33,6 +33,7 @@ from shelfledger.ledger.models import (
     ClearResult,
     CrossingResult,
     Escalation,
+    LaneView,
     LedgerSettings,
     MovementKind,
     ShelfEventResult,
@@ -205,6 +206,53 @@ class LedgerService:
             return self._levels(conn, store_id, sku_id, as_of or self._clock())
 
     # ----------------------------------------------------- human stock movements
+
+    def list_lanes(self, actor: Actor, store_id: str, *, ip: str | None = None) -> list[LaneView]:
+        """Every rack lane of the store with its product, for the screens that restock and
+        count. Floor staff and managers may ask."""
+        permission = (
+            Permission.STOCK_RESTOCK
+            if is_allowed(actor.role, Permission.STOCK_RESTOCK)
+            else Permission.LEDGER_VIEW
+        )
+        self._authorize_stock(
+            actor,
+            permission,
+            obj=f"store:{store_id}",
+            store_id=store_id,
+            reason="list lanes",
+            ip=ip,
+        )
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT l.lane_id, l.rack_id, l.sku_id, s.name, s.barcode FROM lane l "
+                "JOIN sku s ON s.sku_id = l.sku_id WHERE l.store_id = %s "
+                "ORDER BY l.rack_id, s.name, l.lane_id",
+                (store_id,),
+            ).fetchall()
+        return [LaneView(*row) for row in rows]
+
+    def stock_overview(
+        self, actor: Actor, store_id: str, *, ip: str | None = None
+    ) -> list[tuple[str, StockLevels]]:
+        """Stock of every product that has a lane in the store: (product, levels). Managers and
+        reviewers may ask."""
+        self._authorize_stock(
+            actor,
+            Permission.LEDGER_VIEW,
+            obj=f"store:{store_id}",
+            store_id=store_id,
+            reason="stock overview",
+            ip=ip,
+        )
+        now = self._clock()
+        with self._connect() as conn:
+            skus = conn.execute(
+                "SELECT DISTINCT s.sku_id, s.name FROM lane l JOIN sku s ON s.sku_id = l.sku_id "
+                "WHERE l.store_id = %s ORDER BY s.name, s.sku_id",
+                (store_id,),
+            ).fetchall()
+            return [(name, self._levels(conn, store_id, sku_id, now)) for sku_id, name in skus]
 
     def _authorize_stock(
         self,

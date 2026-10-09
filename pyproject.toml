@@ -14,11 +14,14 @@ dependencies = [
   "psycopg[binary]>=3.2,<4",
   "argon2-cffi>=23.1,<26",
   "cryptography>=43",
+  "fastapi>=0.115",
+  "uvicorn>=0.30",
 ]
 
 [project.optional-dependencies]
 dev = [
   "pytest>=8",
+  "httpx2>=2",
   "ruff>=0.6",
   "pip-audit>=2.7",
 ]
@@ -26,6 +29,7 @@ dev = [
 [project.scripts]
 shelfledger-bootstrap-admin = "shelfledger.identity.bootstrap:main"
 shelfledger-simulate = "shelfledger.simulator.cli:main"
+shelfledger-api = "shelfledger.api.cli:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]

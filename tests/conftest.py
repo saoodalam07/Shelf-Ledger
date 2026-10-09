@@ -231,3 +231,109 @@ def entry_state(owner_url):
             ).fetchone()[0]
 
     return _state
+
+
+# --------------------------------------------------------------------------- api helpers
+
+
+@pytest.fixture
+def api_settings():
+    from shelfledger.api import ApiSettings
+
+    return ApiSettings()
+
+
+@pytest.fixture
+def api(migrated, app_url, clock, api_settings):
+    """The app, running on the fake clock."""
+    from shelfledger.api import create_app
+
+    return create_app(app_url, settings=api_settings, clock=clock)
+
+
+@pytest.fixture
+def client(api):
+    from fastapi.testclient import TestClient
+
+    return TestClient(api)
+
+
+@pytest.fixture
+def sign_in(client, make_user):
+    """Make a user of a role (in the test's store unless told otherwise), sign in over HTTP and
+    return headers for later calls. The user's details ride along as `.user`."""
+
+    def _sign_in(role="cashier", *, store_id=None):
+        user = make_user(role, store_id=store_id)
+        response = client.post(
+            "/v1/auth/login", json={"username": user.username, "password": user.password}
+        )
+        assert response.status_code == 200, response.text
+        headers = _Headers({"Authorization": f"Bearer {response.json()['token']}"})
+        headers.user = user
+        return headers
+
+    return _sign_in
+
+
+class _Headers(dict):
+    user = None
+
+
+@pytest.fixture
+def make_device(client, sign_in, store):
+    """Register a camera for the test's store through the admin API; returns a signer."""
+    from base64 import urlsafe_b64encode
+
+    from shelfledger.identity import generate_device_keypair
+
+    def _make(*, device_type="camera", admin=None, name=None):
+        admin = admin or sign_in("admin")
+        private, public = generate_device_keypair()
+        response = client.post(
+            "/v1/admin/devices",
+            headers=admin,
+            json={
+                "name": name or f"cam-{uuid.uuid4().hex[:8]}",
+                "device_type": device_type,
+                "public_key": urlsafe_b64encode(public).decode().rstrip("="),
+            },
+        )
+        assert response.status_code == 201, response.text
+        return _Camera(client, uuid.UUID(response.json()["device_id"]), private)
+
+    return _make
+
+
+class _Camera:
+    """A device that signs events like the real one would."""
+
+    def __init__(self, client, device_id, private_key) -> None:
+        self.client, self.device_id, self.private_key = client, device_id, private_key
+
+    def headers(self, body: bytes, *, now, nonce=None, device_id=None, tamper=False):
+        from base64 import urlsafe_b64encode
+
+        from shelfledger.identity import sign_event
+
+        event = sign_event(
+            self.private_key, device_id or self.device_id, body, now=now, nonce=nonce
+        )
+        signature = bytearray(event.signature)
+        if tamper:
+            signature[0] ^= 1
+        return {
+            "X-Device-Id": str(event.device_id),
+            "X-Timestamp-Ms": str(event.ts_ms),
+            "X-Nonce": event.nonce,
+            "X-Signature": urlsafe_b64encode(bytes(signature)).decode().rstrip("="),
+            "Content-Type": "application/json",
+        }
+
+    def send(self, payload, *, now, raw=None, **kwargs):
+        import json
+
+        body = raw if raw is not None else json.dumps(payload).encode()
+        return self.client.post(
+            "/v1/device/events", content=body, headers=self.headers(body, now=now, **kwargs)
+        )

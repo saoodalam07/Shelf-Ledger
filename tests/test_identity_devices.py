@@ -314,3 +314,57 @@ def test_purge_keeps_live_sessions(service, make_user, login, clock, db_value):
     clock.advance(hours=7)
     service.purge_expired()
     assert db_value("SELECT count(*) FROM user_session WHERE user_id = %s", user.user_id) == 1
+
+
+# ------------------------------------------------------------------- a device has a store
+
+
+def test_a_device_registered_with_a_store_reports_it(service, admin, clock):
+    private, public = generate_device_keypair()
+    device_id = service.register_device(
+        admin,
+        name=f"cam-{uuid.uuid4().hex[:8]}",
+        device_type="camera",
+        public_key=public,
+        store_id=admin.store_id,
+    )
+    verified = service.verify_event(sign_event(private, device_id, PAYLOAD, now=clock.now))
+    assert verified.store_id == admin.store_id and verified.device_type == "camera"
+
+
+def test_a_device_without_a_store_reports_none(service, camera, clock):
+    device_id, key = camera
+    verified = service.verify_event(sign_event(key, device_id, PAYLOAD, now=clock.now))
+    assert verified.store_id is None
+
+
+def test_an_admin_cannot_register_a_device_for_another_store(service, admin, audit_rows):
+    _, public = generate_device_keypair()
+    with pytest.raises(PermissionDenied):
+        service.register_device(
+            admin, name="elsewhere", device_type="camera", public_key=public, store_id="other-shop"
+        )
+
+
+@pytest.mark.parametrize("bad", ["", "a b", "x" * 40, "a;b"])
+def test_a_badly_formed_store_is_invalid_input(service, admin, bad):
+    _, public = generate_device_keypair()
+    with pytest.raises((InvalidInput, PermissionDenied)):
+        service.register_device(
+            admin, name="odd", device_type="camera", public_key=public, store_id=bad
+        )
+
+
+def test_an_admin_cannot_revoke_a_device_of_another_store(service, admin, make_user, login, clock):
+    other = login(make_user("admin", store_id=f"other-{uuid.uuid4().hex[:8]}")).actor
+    _, public = generate_device_keypair()
+    device_id = service.register_device(
+        other,
+        name=f"cam-{uuid.uuid4().hex[:8]}",
+        device_type="camera",
+        public_key=public,
+        store_id=other.store_id,
+    )
+    with pytest.raises(PermissionDenied):
+        service.revoke_device(admin, device_id)
+    service.revoke_device(other, device_id)

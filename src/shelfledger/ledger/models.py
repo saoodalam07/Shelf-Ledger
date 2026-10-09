@@ -143,3 +143,14 @@ class AuditReport:
     def findings(self) -> tuple[AuditLine, ...]:
         """Lines that need a person's attention."""
         return tuple(line for line in self.lines if line.status in ("mismatch", "incomplete"))
+
+
+@dataclass(frozen=True)
+class LaneView:
+    """One rack lane and the product that belongs on it (what a restock screen needs)."""
+
+    lane_id: UUID
+    rack_id: str
+    sku_id: UUID
+    product: str
+    barcode: str
