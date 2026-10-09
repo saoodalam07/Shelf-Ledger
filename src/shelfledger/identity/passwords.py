@@ -4,6 +4,7 @@ Passwords are hashed with Argon2id. The plain password is never stored or logged
 The policy follows NIST SP 800-63B: length matters more than odd character rules.
 """
 
+import secrets
 import unicodedata
 from functools import cache
 
@@ -92,3 +93,19 @@ def _dummy_hash() -> str:
 def burn_time(password: str) -> None:
     """Do the same work as a real check, so an unknown user takes as long as a known one."""
     verify_password(_dummy_hash(), password)
+
+
+_TEMP_ALPHABET = "abcdefghjkmnpqrstuvwxyz23456789"  # no 0/o, 1/l/i: easy to read out loud
+
+
+def generate_temporary_password(username: str = "") -> str:
+    """A random one-time password like 'kx7m-q2wp-n9tc-4hbe' (80 bits), for an admin to read to
+    someone. It passes the normal policy and is replaced by the person at first sign-in."""
+    while True:
+        groups = ["".join(secrets.choice(_TEMP_ALPHABET) for _ in range(4)) for _ in range(4)]
+        candidate = "-".join(groups)
+        try:
+            validate_password(candidate, username)
+        except PasswordPolicyError:
+            continue
+        return candidate

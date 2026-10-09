@@ -93,29 +93,31 @@ def test_nonce_is_unique_per_device(owner_conn):
         )
 
 
-def test_app_user_can_use_session_and_nonce_tables(app_conn):
-    user_id = _user(app_conn, "appuse1")
-    app_conn.execute(
+def test_identity_user_can_use_session_and_nonce_tables(identity_conn):
+    user_id = _user(identity_conn, "appuse1")
+    identity_conn.execute(
         "INSERT INTO user_session (user_id, token_hash, expires_at) "
         "VALUES (%s, %s, now() + interval '1 hour')",
         (user_id, b"c" * 32),
     )
-    app_conn.execute("UPDATE user_session SET revoked_at = now() WHERE user_id = %s", (user_id,))
-    app_conn.execute("DELETE FROM user_session WHERE user_id = %s", (user_id,))
-    device_id = app_conn.execute(
+    identity_conn.execute(
+        "UPDATE user_session SET revoked_at = now() WHERE user_id = %s", (user_id,)
+    )
+    identity_conn.execute("DELETE FROM user_session WHERE user_id = %s", (user_id,))
+    device_id = identity_conn.execute(
         "INSERT INTO device_registry (device_type, name) VALUES ('camera', 'cam-a1') "
         "RETURNING device_id"
     ).fetchone()[0]
-    app_conn.execute(
+    identity_conn.execute(
         "INSERT INTO event_nonce (device_id, nonce) VALUES (%s, 'n-0000000000000002')",
         (device_id,),
     )
-    app_conn.execute("DELETE FROM event_nonce WHERE device_id = %s", (device_id,))
+    identity_conn.execute("DELETE FROM event_nonce WHERE device_id = %s", (device_id,))
 
 
-def test_app_user_cannot_rewrite_nonce_history(app_conn):
+def test_identity_user_cannot_rewrite_nonce_history(identity_conn):
     with pytest.raises(errors.InsufficientPrivilege):
-        app_conn.execute("UPDATE event_nonce SET nonce = 'x'")
+        identity_conn.execute("UPDATE event_nonce SET nonce = 'x'")
 
 
 def test_other_roles_have_no_access_to_new_tables(owner_conn):
@@ -146,6 +148,8 @@ def test_downgrade_to_0001_and_back(alembic_cfg, owner_url):
             "cart_track",
             "shelf_alert",
             "track_handoff",
+            "user_mfa",
+            "mfa_recovery_code",
         }
         assert not {"failed_attempts", "locked_until"} & _cols(conn, "user_account")
         assert "public_key" not in _cols(conn, "device_registry")

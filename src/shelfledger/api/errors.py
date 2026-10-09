@@ -41,9 +41,11 @@ class RateLimited(Exception):
 
 # (exception class, status, code); the first match wins, so subclasses come before bases
 _TABLE: list[tuple[type[Exception], int, str]] = [
+    (identity_errors.MfaRequired, 401, "mfa_required"),
     (identity_errors.AuthenticationFailed, 401, "invalid_credentials"),
     (identity_errors.SessionInvalid, 401, "session_invalid"),
     (identity_errors.EventRejected, 401, "event_rejected"),
+    (identity_errors.SetupRequired, 403, "setup_required"),
     (identity_errors.PermissionDenied, 403, "forbidden"),
     (identity_errors.NotFound, 404, "not_found"),
     (identity_errors.Conflict, 409, "conflict"),

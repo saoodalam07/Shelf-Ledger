@@ -105,9 +105,9 @@ def test_cli_shows_a_clean_error_for_a_weak_password(monkeypatch, capsys, app_ur
 
 
 def test_cli_needs_the_database_url(monkeypatch, capsys, store):
-    monkeypatch.delenv("APP_DATABASE_URL", raising=False)
+    monkeypatch.delenv("IDENTITY_DATABASE_URL", raising=False)
     assert main(["--username", _name(), "--store", store]) == 2
-    assert "APP_DATABASE_URL" in capsys.readouterr().err
+    assert "IDENTITY_DATABASE_URL" in capsys.readouterr().err
 
 
 def test_password_is_never_a_command_line_argument():

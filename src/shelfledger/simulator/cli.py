@@ -29,6 +29,8 @@ def _database_url() -> str:
     url = os.environ.get("APP_DATABASE_URL")
     if not url:
         sys.exit("APP_DATABASE_URL is not set. The simulator uses the app's own database role.")
+    if not os.environ.get("IDENTITY_DATABASE_URL"):
+        sys.exit("IDENTITY_DATABASE_URL is not set. Sign-in uses the identity database role.")
     return url.replace("postgresql+psycopg://", "postgresql://")
 
 

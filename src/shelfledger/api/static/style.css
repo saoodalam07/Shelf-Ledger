@@ -49,6 +49,8 @@ main { max-width: 1200px; margin: 0 auto; padding: 1rem; padding-bottom: calc(2r
 .panel { display: grid; grid-template-columns: minmax(0, 1fr); gap: .75rem; }
 
 /* controls */
+[hidden] { display: none !important; }
+a.btn { display: inline-flex; align-items: center; text-decoration: none; }
 .btn { font: inherit; font-weight: 600; min-height: 44px; padding: .5rem 1rem; border-radius: 10px; border: 1px solid var(--line); background: var(--card); color: var(--fg); cursor: pointer; }
 .btn:hover:not(:disabled) { border-color: var(--accent); }
 .btn:disabled { opacity: .5; cursor: not-allowed; }
@@ -127,8 +129,21 @@ input[type="radio"] { width: 1.2rem; min-height: 0; height: 1.2rem; margin-top: 
 .login-wrap { min-height: 100vh; display: grid; place-content: center; gap: .75rem; padding: 1rem; justify-items: center; }
 .login-wrap .lang { justify-self: end; }
 .login-card { width: min(24rem, 100%); background: var(--card); border: 1px solid var(--line); border-radius: 14px; padding: 1.5rem; box-shadow: var(--shadow); }
+.form-msg.info { color: var(--fg); font-weight: 500; }
 .form-msg { color: var(--bad); min-height: 1.4em; margin: 0 0 .5rem; font-weight: 600; }
 .fine { color: var(--muted); font-size: .85rem; margin: 1rem 0 0; text-align: center; }
+
+/* two-step sign-in and one-time secrets */
+.secret { font-family: var(--mono); font-size: 1.05rem; letter-spacing: .06em; background: var(--bg); border: 1px dashed var(--line); border-radius: 10px; padding: .8rem 1rem; margin: .5rem 0 1rem; white-space: pre-wrap; word-break: break-all; user-select: all; }
+.secret.multi { columns: 2; column-gap: 1.5rem; }
+.steps { display: grid; gap: 1rem; max-width: 34rem; }
+.step { background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 1rem 1.1rem; }
+.step.done { opacity: .65; }
+.step h2 { margin-top: 0; }
+.gate { max-width: 34rem; margin: 1rem auto; }
+.codes { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: .4rem 1rem; margin: .5rem 0 1rem; padding: 0; list-style: none; font-family: var(--mono); font-size: 1.05rem; }
+.check { display: flex; gap: .6rem; align-items: center; margin: .75rem 0; }
+.check input { width: 1.3rem; min-height: 1.3rem; }
 
 /* dialog and toasts */
 dialog { border: 1px solid var(--line); border-radius: 14px; padding: 1.25rem; width: min(28rem, calc(100vw - 2rem)); background: var(--card); color: var(--fg); }

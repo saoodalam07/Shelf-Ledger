@@ -5,7 +5,11 @@ stock ledger that links unbilled shelf removals to a checkout (M3). Requirements
 (`docs/`). Alerts always say "review needed"; nothing ever charges or accuses a customer
 automatically.
 
-**Status: Task 11 (web screens) done.** The HTTP API now has a browser front end at `/app/`: cashier,
+**Status: Task 12 (security hardening) done.** Managers and admins now sign in with a second step (a
+6-digit code from an authenticator app, with one-use recovery codes), admins can give a forgetful
+person a temporary password they must replace at first sign-in, and the identity service has its own
+database role, so a flaw in carts, cases, the ledger or alerts cannot read passwords, sessions,
+device keys or two-step secrets. Before that, Task 11 (web screens): The HTTP API now has a browser front end at `/app/`: cashier,
 reviewer, manager, floor staff and admin screens, in English and Roman Urdu. Behind it, the API: cashier, guard, reviewer,
 manager, staff and camera routes talk to the services over HTTP. Sign-in and roles are checked on every
 route, errors are safe (no secrets, no echoed input), cameras send signed events, and every route
@@ -64,11 +68,13 @@ bytes instead of text and Alembic fails at connect time.
 | Role | Used by | Rights |
 | --- | --- | --- |
 | `migration_owner` | `alembic` only | Owns the database and every object |
-| `app_user` | services | Read and write data; no schema changes; `audit_log` is INSERT and SELECT only |
+| `app_user` | business services (carts, cases, ledger, alerts) | Read and write business data; no schema changes; `audit_log` is INSERT and SELECT only; of `user_account` only `user_id, username, role, store_id, active, created_at` can be read, nothing written; no access to sessions, device keys, nonces or two-step tables |
+| `identity_user` | the identity service only | Passwords, sessions, device keys, nonces, two-step secrets and recovery codes; INSERT on `audit_log`; nothing else |
 
 `audit_log` is append-only twice over: `app_user` has no UPDATE, DELETE or TRUNCATE right, and a
 trigger rejects those operations for every role. Never give services the `migration_owner`
-credentials.
+credentials. `infra/db/init/01-roles.sh` (needs `IDENTITY_USER_PASSWORD`) must run before migration 0009,
+which refuses to run if `identity_user` does not exist.
 
 ## Identity service
 
@@ -77,7 +83,7 @@ Python package `shelfledger.identity` (in `src/`). Services use it like this:
 ```python
 from shelfledger.identity import IdentityService, Permission, connect_with
 
-identity = IdentityService(connect_with(APP_DATABASE_URL))
+identity = IdentityService(connect_with(IDENTITY_DATABASE_URL), mfa_key=MFA_KEY)
 result = identity.login("alice", password, ip=request_ip)  # returns a token and the Actor
 actor = identity.authenticate_session(result.token)  # on every later request
 identity.authorize(actor, Permission.CASE_DECIDE, object="case:42", store_id="s1")
@@ -104,9 +110,24 @@ What is enforced:
 | Audit | Logins, failures, refusals, user changes and device events all go to `audit_log` |
 | Device events | Ed25519 signature over device, time, one-time nonce and payload; replays refused |
 
-Not included yet (planned): two-factor login (MFA), admin password reset with forced change at
-next login, and a separate database role for the identity service so other services cannot read
-password hashes.
+### Two-step sign-in, temporary passwords and the identity role (Task 12)
+
+| Area | Rule |
+| --- | --- |
+| Two-step codes | RFC 6238 (SHA-1, 6 digits, 30 s), any authenticator app; a phone up to one step fast or slow still works; a code works once (its time step must be newer than the last one accepted) |
+| Secret at rest | AES-256-GCM with a key from `MFA_ENCRYPTION_KEY` (never in the database), bound to the owner's user id so it cannot be copied onto another row; if the key is missing or wrong, sign-in with a code fails closed |
+| Recovery codes | 8 one-use codes (50 bits each), stored only as hashes, shown once; they still work if the key is lost |
+| Sign-in | Password first. If two-step is on and no code is sent the answer is `mfa_required` (only after the password was right, so a wrong password never reveals it). A wrong code counts toward the same lockout as a wrong password |
+| Who must use it | `IdentitySettings.mfa_required_roles`; `shelfledger-api` makes it manager and admin unless `SHELFLEDGER_MFA_REQUIRED=0`. Until set up, the session can only finish setup: every permission check answers `setup_required` |
+| Own account | `GET /v1/me/mfa`, `POST /v1/me/mfa/setup` (password), `/confirm` (code, returns recovery codes), `/disable` (password and code; refused for required roles), `/recovery-codes` (password and code) |
+| Admin reset | `POST /v1/admin/users/{id}/reset-password` gives a temporary password (shown once, valid `temp_password_hours` = 24, ends the person's sessions, lifts a lockout); the person must choose their own at the next sign-in. Users added by an admin start the same way unless `temporary_password` is false. `POST .../reset-mfa` switches someone's two-step off (lost phone), ends their sessions. Never for yourself or another store |
+| Passwords | A new password must differ from the current one |
+
+Make the key once: `shelfledger-make-mfa-key`. Keep it secret, out of git, and back it up.
+
+Limits to know: setup shows the key as text and an `otpauth://` link, not a QR code (no
+third-party code is loaded by the web app); time-based codes need the server clock to be right;
+an admin who loses both phone and recovery codes needs another admin to reset them.
 
 ## Ledger service
 
@@ -338,7 +359,7 @@ shelfledger-simulate run --carts                         # bills come from troll
 shelfledger-simulate run --alerts                        # wrong-rack items open shelf alerts
 ```
 
-It needs `APP_DATABASE_URL` and a migrated database, like the tests. Every run uses a brand-new
+It needs `APP_DATABASE_URL`, `IDENTITY_DATABASE_URL` and a migrated database, like the tests. Every run uses a brand-new
 store ID, so runs never disturb each other. The same seed repeats a day exactly, and plans use a
 separate random stream from the noise, so one plan can be replayed under different noise.
 
@@ -476,13 +497,13 @@ paid; the bill, put-backs and rack count now follow the whole visit, and tests c
 
 ## HTTP API
 
-Run: `shelfledger-api` (needs `DATABASE_URL` for the `app_user` role). Interactive docs are off
+Run: `shelfledger-api` (needs `APP_DATABASE_URL` for `app_user`, `IDENTITY_DATABASE_URL` for `identity_user`, and `MFA_ENCRYPTION_KEY` while two-step sign-in is required). Interactive docs are off
 unless `ApiSettings(docs_enabled=True)`. All paths are under `/v1` except `/healthz` and
 `/readyz`.
 
 **Sign-in.** `POST /v1/auth/login` returns a bearer token (only its hash is stored; 8 h absolute,
 30 min idle; 5 wrong passwords lock the account). Send `Authorization: Bearer <token>`.
-`POST /v1/auth/logout`, `GET /v1/me`, `POST /v1/me/password` (ends every session).
+`POST /v1/auth/logout`, `GET /v1/me` (includes `pending`: what must be finished first), `POST /v1/me/password` (ends every session). Login also takes an optional `code` for two-step sign-in.
 
 **Routes by role** (anything else is `403 forbidden`, audited; no token is `401`):
 
@@ -517,7 +538,7 @@ for devices), sign-in and per-device rate limits, CORS off by default, a safe `5
 nothing.
 
 **Not yet:** a connection pool, an audit-read route, a POS route (OI-01), scheduled sweep and audit
-jobs (Task 14), MFA (Task 12).
+jobs (Task 14).
 
 ## Web app
 

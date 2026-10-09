@@ -9,6 +9,7 @@ same plans can be replayed under different noise.
 from __future__ import annotations
 
 import heapq
+import os
 import random
 import uuid
 from collections import defaultdict
@@ -78,6 +79,16 @@ class RunTrace:
     log: list[str] = field(default_factory=list)
 
 
+def _identity_url() -> str:
+    """The simulator signs people in through the identity role, like the real API does."""
+    url = os.environ.get("IDENTITY_DATABASE_URL")
+    if not url:
+        raise RuntimeError(
+            "IDENTITY_DATABASE_URL is not set. The identity service needs its own role."
+        )
+    return url
+
+
 class Store:
     """A fake store with one rack lane per product, created through the app's own database role."""
 
@@ -141,7 +152,7 @@ class Engine:
         self.close_at = close_at
         self.staff_round = staff_round
         self.clock = SimClock()
-        identity = IdentityService(connect_with(app_url), clock=self.clock)
+        identity = IdentityService(connect_with(_identity_url()), clock=self.clock)
         self.ledger = LedgerService(
             connect_with(app_url),
             identity,

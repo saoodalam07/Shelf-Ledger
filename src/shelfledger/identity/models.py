@@ -16,6 +16,11 @@ class IdentitySettings:
     session_ttl_hours: int = 8  # absolute limit, activity does not extend it
     session_idle_minutes: int = 30
     event_clock_skew_seconds: int = 60  # how far a device clock may differ from the server
+    # Roles that must use two-step sign-in. Until such a person has set it up, their session can
+    # only finish that setup. Empty here so the library stays easy to use in tests; the
+    # production entry point (shelfledger-api) turns it on for manager and admin.
+    mfa_required_roles: frozenset[Role] = frozenset()
+    temp_password_hours: int = 24  # how long a password issued by an admin stays usable
 
 
 @dataclass(frozen=True)
@@ -26,6 +31,10 @@ class Actor:
     username: str
     role: Role
     store_id: str
+    # What this person must finish before anything else: "password_change" (an admin issued a
+    # temporary password) and/or "mfa_setup" (the role needs two-step sign-in and it is not on).
+    # While this is not empty every permission check refuses; only the setup calls work.
+    pending: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -44,6 +53,7 @@ class UserView:
     role: Role
     active: bool
     created_at: datetime
+    mfa_enabled: bool = False
 
 
 @dataclass(frozen=True)
@@ -56,3 +66,26 @@ class DeviceView:
     status: str
     certificate_expiry: datetime | None
     created_at: datetime
+
+
+@dataclass(frozen=True)
+class TemporaryPassword:
+    """What an admin gets after resetting someone's password. Shown once, never stored."""
+
+    password: str
+    expires_at: datetime
+
+
+@dataclass(frozen=True)
+class MfaSetup:
+    """The secret of a new authenticator entry. Shown once, while setting up."""
+
+    secret: str  # base32, grouped for reading
+    uri: str  # otpauth:// link that authenticator apps can open
+
+
+@dataclass(frozen=True)
+class MfaStatus:
+    enabled: bool
+    required: bool  # the role must keep it on
+    recovery_codes_left: int

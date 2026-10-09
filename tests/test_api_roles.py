@@ -63,6 +63,8 @@ ROUTES = [
     ("GET", "/v1/admin/devices", None, ADMIN),
     ("POST", f"/v1/admin/users/{ANY}/deactivate", None, ADMIN),
     ("POST", f"/v1/admin/users/{ANY}/role", {"role": "cashier"}, ADMIN),
+    ("POST", f"/v1/admin/users/{ANY}/reset-password", None, ADMIN),
+    ("POST", f"/v1/admin/users/{ANY}/reset-mfa", None, ADMIN),
     (
         "POST",
         "/v1/admin/devices",

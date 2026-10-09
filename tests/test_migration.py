@@ -27,6 +27,8 @@ EXPECTED_TABLES = {
     "cart_track",
     "shelf_alert",
     "track_handoff",
+    "user_mfa",
+    "mfa_recovery_code",
 }
 
 

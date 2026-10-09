@@ -449,6 +449,8 @@ def test_an_admin_adds_a_user_who_can_then_sign_in(client, sign_in):
     )
     assert signed.status_code == 200
     assert signed.json()["user"]["store_id"] == admin.user.store  # always the admin's own store
+    # the admin typed that password, so the new person must choose their own first
+    assert signed.json()["user"]["pending"] == ["password_change"]
 
 
 def test_a_new_user_cannot_be_placed_in_another_store_by_asking(client, sign_in):
@@ -546,7 +548,14 @@ def test_the_admin_sees_the_people_of_their_own_store_without_any_secret(
     assert mine.username in names and admin.user.username in names
     assert other.username not in names
     for person in people.json():
-        assert set(person) == {"user_id", "username", "role", "active", "created_at"}
+        assert set(person) == {
+            "user_id",
+            "username",
+            "role",
+            "active",
+            "created_at",
+            "mfa_enabled",
+        }
     assert "argon2" not in people.text and "password" not in people.text
 
 

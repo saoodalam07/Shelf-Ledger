@@ -3,7 +3,8 @@
     shelfledger-bootstrap-admin --username owner1 --store s1
 
 The password is typed at a hidden prompt, never passed as an argument (arguments show up in
-process lists and shell history). The database URL comes from APP_DATABASE_URL.
+process lists and shell history). The database URL comes from IDENTITY_DATABASE_URL
+(the identity role).
 """
 
 import argparse
@@ -22,9 +23,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--store", required=True)
     args = parser.parse_args(argv)
 
-    url = os.environ.get("APP_DATABASE_URL")
+    url = os.environ.get("IDENTITY_DATABASE_URL")
     if not url:
-        print("Error: APP_DATABASE_URL is not set.", file=sys.stderr)
+        print("Error: IDENTITY_DATABASE_URL is not set.", file=sys.stderr)
         return 2
 
     password = getpass.getpass("Password: ")

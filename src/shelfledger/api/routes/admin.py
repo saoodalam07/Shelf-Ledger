@@ -22,6 +22,9 @@ class UserIn(_In):
     username: Annotated[str, Field(min_length=1, max_length=64)]
     password: Annotated[str, Field(min_length=1, max_length=256)]
     role: Annotated[Role, Field(strict=False)]  # a word from the list, as text
+    # True (the default): the password is temporary, the person must choose their own at first
+    # sign-in. False only for accounts nobody will type a password into by hand.
+    temporary_password: bool = True
 
 
 class RoleIn(_In):
@@ -63,6 +66,7 @@ def create_user(body: UserIn, actor: ActorDep, request: Request, services: Servi
         password=body.password,
         role=body.role,
         store_id=actor.store_id,
+        temporary=body.temporary_password,
         ip=client_ip(request),
     )
     return reply({"user_id": user_id}, 201)
@@ -79,6 +83,21 @@ def change_role(
     user_id: UUID, body: RoleIn, actor: ActorDep, request: Request, services: ServicesDep
 ) -> Response:
     services.identity.change_role(actor, user_id, body.role, ip=client_ip(request))
+    return Response(status_code=204)
+
+
+@router.post("/users/{user_id}/reset-password")
+def reset_password(user_id: UUID, actor: ActorDep, request: Request, services: ServicesDep):
+    """Give someone a temporary password (they forgot theirs). Shown once, here only: read it to
+    them. They must choose their own at first sign-in, before it expires."""
+    temp = services.identity.reset_password(actor, user_id, ip=client_ip(request))
+    return reply({"temporary_password": temp.password, "expires_at": temp.expires_at})
+
+
+@router.post("/users/{user_id}/reset-mfa", status_code=204)
+def reset_mfa(user_id: UUID, actor: ActorDep, request: Request, services: ServicesDep) -> Response:
+    """Switch off someone's two-step sign-in (lost phone, no recovery codes)."""
+    services.identity.reset_mfa(actor, user_id, ip=client_ip(request))
     return Response(status_code=204)
 
 

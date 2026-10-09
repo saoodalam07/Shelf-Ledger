@@ -260,6 +260,7 @@ def test_the_user_list_holds_no_password_data(service, admin):
         "role",
         "active",
         "created_at",
+        "mfa_enabled",
     }
 
 

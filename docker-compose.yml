@@ -9,6 +9,7 @@ services:
       POSTGRES_DB: ${POSTGRES_DB:?set POSTGRES_DB in .env}
       MIGRATION_OWNER_PASSWORD: ${MIGRATION_OWNER_PASSWORD:?set MIGRATION_OWNER_PASSWORD in .env}
       APP_USER_PASSWORD: ${APP_USER_PASSWORD:?set APP_USER_PASSWORD in .env}
+      IDENTITY_USER_PASSWORD: ${IDENTITY_USER_PASSWORD:?set IDENTITY_USER_PASSWORD in .env}
     ports:
       # Bound to localhost only: the database is never exposed to the network
       - "127.0.0.1:5432:5432"

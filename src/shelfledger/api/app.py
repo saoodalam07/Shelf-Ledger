@@ -26,7 +26,7 @@ from shelfledger.api.routes import (
 from shelfledger.api.settings import ApiSettings
 from shelfledger.carts import CartService
 from shelfledger.cases import CaseService
-from shelfledger.identity import IdentityService, connect_with
+from shelfledger.identity import IdentityService, IdentitySettings, connect_with
 from shelfledger.identity.db import ConnectionFactory
 from shelfledger.ledger import LedgerService
 
@@ -35,9 +35,17 @@ def build_services(
     connect: ConnectionFactory,
     settings: ApiSettings,
     clock: Callable[[], datetime] | None = None,
+    *,
+    identity_connect: ConnectionFactory,
+    mfa_key: bytes | None = None,
+    identity_settings: IdentitySettings | None = None,
 ) -> Services:
+    """`connect` is the business role (app_user); `identity_connect` is the identity role, the
+    only one that can touch passwords, sessions, device keys and two-step secrets."""
     kwargs = {"clock": clock} if clock else {}
-    identity = IdentityService(connect, **kwargs)
+    identity = IdentityService(
+        identity_connect, settings=identity_settings, mfa_key=mfa_key, **kwargs
+    )
     ledger = LedgerService(connect, identity, **kwargs)
     return Services(
         connect=connect,
@@ -55,15 +63,23 @@ def build_services(
 def create_app(
     database_url: str | None = None,
     *,
+    identity_database_url: str | None = None,
+    mfa_key: bytes | None = None,
+    identity_settings: IdentitySettings | None = None,
     settings: ApiSettings | None = None,
     clock: Callable[[], datetime] | None = None,
 ) -> FastAPI:
-    """The app. `database_url` is the app_user connection (APP_DATABASE_URL by default): the
-    API never holds the migration owner's password."""
+    """The app. `database_url` is the app_user connection (APP_DATABASE_URL by default) and
+    `identity_database_url` the identity_user one (IDENTITY_DATABASE_URL): the API never holds
+    the migration owner's password. `mfa_key` seals the two-step secrets; without it two-step
+    sign-in cannot be set up."""
     settings = settings or ApiSettings()
     url = database_url or os.environ.get("APP_DATABASE_URL")
     if not url:
         raise RuntimeError("APP_DATABASE_URL is not set.")
+    identity_url = identity_database_url or os.environ.get("IDENTITY_DATABASE_URL")
+    if not identity_url:
+        raise RuntimeError("IDENTITY_DATABASE_URL is not set.")
     app = FastAPI(
         title="ShelfLedger",
         docs_url="/docs" if settings.docs_enabled else None,
@@ -71,7 +87,12 @@ def create_app(
         openapi_url="/openapi.json" if settings.docs_enabled else None,
     )
     app.state.services = build_services(
-        connect_with(url), settings, clock or (lambda: datetime.now(UTC))
+        connect_with(url),
+        settings,
+        clock or (lambda: datetime.now(UTC)),
+        identity_connect=connect_with(identity_url),
+        mfa_key=mfa_key,
+        identity_settings=identity_settings,
     )
     install_error_handlers(app)
     if settings.cors_origins:

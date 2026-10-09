@@ -163,7 +163,12 @@ def test_signing_in_gives_a_token_that_works(client, make_user):
     )
     assert response.status_code == 200
     body = response.json()
-    assert body["user"] == {"username": user.username, "role": "cashier", "store_id": user.store}
+    assert body["user"] == {
+        "username": user.username,
+        "role": "cashier",
+        "store_id": user.store,
+        "pending": [],
+    }
     me = client.get("/v1/me", headers={"Authorization": f"Bearer {body['token']}"})
     assert me.status_code == 200 and me.json() == body["user"]
 

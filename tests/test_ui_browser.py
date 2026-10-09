@@ -25,7 +25,7 @@ expect = sync_api.expect
 
 RAW_KEY = re.compile(
     r"\b(?:nav|cart|carts|cases|cstate|astate|alerts|racks|stock|users|devices|dtype|dstate|"
-    r"line|err|login|pw|role|state|outcome|res|src)\.[A-Za-z_.]+\b"
+    r"line|err|login|pw|role|state|outcome|res|src|sec|gate)\.[A-Za-z_.]+\b"
 )
 
 
@@ -323,6 +323,18 @@ def test_a_reviewer_looks_decides_and_the_case_moves_to_finished(page, make_user
     see(page, "the chocolate was on the next rack")
     page.get_by_role("button", name="To do").click()
     see(page, "No cases here.")
+
+
+def test_the_bill_box_shows_only_when_a_case_was_paid_after_the_check(page, make_user, open_case):
+    sign_in(page, make_user("reviewer"))
+    page.get_by_role("button", name=re.compile("Dairy Milk")).first.click()
+    page.get_by_role("button", name="Start checking").click()
+    see(page, "Your decision")
+    assert page.locator("#decision-bill").is_hidden()  # a hidden box must really be hidden
+    page.get_by_label("False alarm").check()
+    assert page.locator("#decision-bill").is_hidden()
+    page.get_by_label("Paid after check").check()
+    expect(page.locator("#decision-bill")).to_be_visible()
 
 
 def test_a_reviewer_cannot_write_off_stock_but_a_manager_can(

@@ -111,6 +111,11 @@ export function setSession(newToken) {
 let onExpired = () => {};
 export function whenExpired(fn) { onExpired = fn; }
 
+// Called when the server says the person must first finish account setup (a new password or
+// two-step sign-in), for example because an admin reset their password while they were signed in.
+let onSetup = () => {};
+export function whenSetupNeeded(fn) { onSetup = fn; }
+
 /* ------------------------------------------------------------------ the API */
 
 export class ApiError extends Error {
@@ -126,6 +131,7 @@ function describe(status, body) {
   const code = body && body.error;
   if (code === 'forbidden') return t('err.forbidden');
   if (code === 'session_invalid') return t('err.expired');
+  if (code === 'setup_required') return t('err.setup');
   if (code === 'rate_limited') return t('err.slow');
   if (code === 'internal' || status >= 500) return t('err.internal');
   if (code === 'invalid_request' && Array.isArray(body.fields) && body.fields.length) {
@@ -154,6 +160,7 @@ export async function api(method, path, body) {
   try { data = await res.json(); } catch (e) { /* not JSON */ }
   if (!res.ok) {
     if (res.status === 401 && data && data.error === 'session_invalid' && token) onExpired();
+    if (res.status === 403 && data && data.error === 'setup_required' && token) onSetup();
     throw new ApiError(res.status, data);
   }
   return data;
@@ -238,6 +245,25 @@ export function askReason({ title, intro, label, confirm, danger }) {
     title, intro, confirm, danger,
     fields: [{ name: 'reason', label: label || t('reason'), type: 'textarea', maxlength: 500 }],
   }).then((v) => (v ? v.reason : null));
+}
+
+// Show a value that is displayed only once (a temporary password, a setup key, recovery codes)
+// in a dialog, with a Copy button. Resolves when the dialog is closed. Nothing is stored.
+export function showSecret({ title, intro, text, multiline }) {
+  const dlg = document.getElementById('dlg');
+  return new Promise((resolve) => {
+    const copy = h('button', { type: 'button', class: 'btn', text: t('copy'), onclick: async () => {
+      try { await navigator.clipboard.writeText(text); toast(t('copied'), 'ok'); } catch (e) { toast(t('copy.fail'), 'bad'); }
+    } });
+    const close = h('button', { type: 'button', class: 'btn primary', text: t('close'), onclick: () => dlg.close('ok') });
+    dlg.addEventListener('close', () => resolve(), { once: true });
+    fill(dlg, h('div', { class: 'dialog-form' },
+      h('h2', { text: title }), intro ? h('p', { class: 'muted', text: intro }) : null,
+      h('pre', { class: 'secret' + (multiline ? ' multi' : ''), text, tabindex: '0' }),
+      h('div', { class: 'row end' }, copy, close)));
+    dlg.showModal();
+    close.focus();
+  });
 }
 
 export function dialogOpen() {

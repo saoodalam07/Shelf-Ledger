@@ -30,8 +30,22 @@ class PermissionDenied(IdentityError):
         super().__init__("You are not allowed to do this.")
 
 
+class MfaRequired(IdentityError):
+    """The password was right, but this account needs a code from the authenticator app."""
+
+    def __init__(self) -> None:
+        super().__init__("A code from your authenticator app is needed.")
+
+
 class PasswordPolicyError(IdentityError):
     """The password does not meet the policy. The message says which rule failed."""
+
+
+class SetupRequired(PermissionDenied):
+    """The person must finish account setup (new password or two-step sign-in) first."""
+
+    def __init__(self) -> None:
+        IdentityError.__init__(self, "Finish setting up your account first.")
 
 
 class InvalidInput(IdentityError):

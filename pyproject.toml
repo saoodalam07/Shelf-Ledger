@@ -30,6 +30,7 @@ dev = [
 shelfledger-bootstrap-admin = "shelfledger.identity.bootstrap:main"
 shelfledger-simulate = "shelfledger.simulator.cli:main"
 shelfledger-api = "shelfledger.api.cli:main"
+shelfledger-make-mfa-key = "shelfledger.api.cli:make_mfa_key"
 
 [tool.setuptools.packages.find]
 where = ["src"]
@@ -51,3 +52,5 @@ select = ["E", "F", "I", "B", "UP"]
 
 [tool.ruff.lint.per-file-ignores]
 "infra/migrations/versions/*.py" = ["E501"]
+# it reuses the browser fixtures of test_ui_browser.py by importing them
+"tests/test_ui_browser_mfa.py" = ["F401", "F811"]

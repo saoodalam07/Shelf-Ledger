@@ -3,6 +3,7 @@
 Required environment (see .env.example):
     MIGRATION_DATABASE_URL  connects as migration_owner
     APP_DATABASE_URL        connects as app_user
+    IDENTITY_DATABASE_URL   connects as identity_user (passwords, sessions, device keys, 2-step)
 """
 
 import os
@@ -49,6 +50,11 @@ def app_url() -> str:
 
 
 @pytest.fixture(scope="session")
+def identity_url() -> str:
+    return _env_url("IDENTITY_DATABASE_URL")
+
+
+@pytest.fixture(scope="session")
 def migrated(alembic_cfg: Config) -> None:
     """Start from an empty schema and apply every migration."""
     command.downgrade(alembic_cfg, "base")
@@ -72,6 +78,11 @@ def owner_conn(migrated, owner_url):
 @pytest.fixture
 def app_conn(migrated, app_url):
     yield from _connect(app_url)
+
+
+@pytest.fixture
+def identity_conn(migrated, identity_url):
+    yield from _connect(identity_url)
 
 
 # ------------------------------------------------------------- identity helpers
@@ -99,8 +110,8 @@ def clock() -> FakeClock:
 
 
 @pytest.fixture
-def service(migrated, app_url, clock) -> IdentityService:
-    return IdentityService(connect_with(app_url), clock=clock)
+def service(migrated, identity_url, clock) -> IdentityService:
+    return IdentityService(connect_with(identity_url), clock=clock)
 
 
 @pytest.fixture
@@ -244,11 +255,13 @@ def api_settings():
 
 
 @pytest.fixture
-def api(migrated, app_url, clock, api_settings):
+def api(migrated, app_url, identity_url, clock, api_settings):
     """The app, running on the fake clock."""
     from shelfledger.api import create_app
 
-    return create_app(app_url, settings=api_settings, clock=clock)
+    return create_app(
+        app_url, identity_database_url=identity_url, settings=api_settings, clock=clock
+    )
 
 
 @pytest.fixture
