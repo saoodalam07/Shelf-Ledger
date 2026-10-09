@@ -32,8 +32,10 @@ jobs:
       PGPASSWORD: postgres-ci-only
       MIGRATION_OWNER_PASSWORD: ci-owner-only
       APP_USER_PASSWORD: ci-app-only
+      IDENTITY_USER_PASSWORD: ci-identity-only
       MIGRATION_DATABASE_URL: postgresql+psycopg://migration_owner:ci-owner-only@localhost:5432/shelfledger
       APP_DATABASE_URL: postgresql+psycopg://app_user:ci-app-only@localhost:5432/shelfledger
+      IDENTITY_DATABASE_URL: postgresql+psycopg://identity_user:ci-identity-only@localhost:5432/shelfledger
     steps:
       - uses: actions/checkout@v4
 
