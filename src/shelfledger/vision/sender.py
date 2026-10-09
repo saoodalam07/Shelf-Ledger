@@ -123,7 +123,11 @@ class UrllibTransport:
         )
 
     def post(self, url, headers, body, timeout) -> Response:
-        request = urllib.request.Request(url, data=body, headers=headers, method="POST")
+        return self.request("POST", url, headers, body, timeout)
+
+    def request(self, method, url, headers, body, timeout) -> Response:
+        """Any method, same safety rules: no redirects, answer size capped, TLS checked."""
+        request = urllib.request.Request(url, data=body, headers=headers, method=method)
         try:
             with self._opener.open(request, timeout=timeout) as reply:
                 return Response(reply.status, _json(reply.read(MAX_RESPONSE_BYTES)))

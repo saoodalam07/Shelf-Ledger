@@ -15,6 +15,7 @@ import argparse
 import json
 import logging
 import os
+import signal
 import sys
 import threading
 import time
@@ -47,6 +48,12 @@ from shelfledger.vision.sources import CaptureSource, SourceError, SourceSpec, r
 from shelfledger.vision.types import TimedFrame
 
 log = logging.getLogger("shelfledger.vision")
+
+# `run` exit codes, for a service manager: 0 stopped on request or a recording ended (do not
+# restart), 2 wrong setup (do not restart: it would fail again), 3 a live camera or stream
+# stopped giving pictures, 4 the detector kept failing (both: restart is the right reaction)
+EXIT_SOURCE_LOST = 3
+EXIT_DETECTOR_FAILED = 4
 EXPECTED_ERRORS = (
     ConfigError,
     GalleryError,
@@ -77,10 +84,11 @@ def process_stream(
     *,
     max_frames: int | None = None,
     max_bad_frames_in_a_row: int = 50,
+    stats: Counter[str] | None = None,
 ) -> Counter[str]:
     """Pictures in, events out. A damaged frame is skipped; a detector that keeps failing stops
     the run loudly instead of watching nothing while looking healthy."""
-    stats: Counter[str] = Counter()
+    stats = Counter() if stats is None else stats  # a caller may keep it even if we raise
     first: datetime | None = None
     bad_run = 0
     for n, frame in enumerate(frames):
@@ -103,6 +111,34 @@ def process_stream(
             stats[f"event_{event.type}"] += 1
             emit(event, (frame.ts - first).total_seconds())
     return stats
+
+
+def _until_stopped(frames: Iterable[TimedFrame], stop: threading.Event) -> Iterable[TimedFrame]:
+    """The same pictures, but ending after the frame in hand once a stop was asked for."""
+    for frame in frames:
+        if stop.is_set():
+            return
+        yield frame
+
+
+class _StopSignals:
+    """While active, SIGTERM and SIGINT ask the run to finish cleanly instead of killing it.
+    Only possible on the main thread; elsewhere (tests, embedding) it does nothing."""
+
+    def __init__(self, stop: threading.Event) -> None:
+        self._stop, self._old = stop, {}
+
+    def __enter__(self):
+        for name in ("SIGTERM", "SIGINT"):
+            try:
+                self._old[name] = signal.signal(getattr(signal, name), lambda *_: self._stop.set())
+            except ValueError:  # not the main thread
+                pass
+        return self
+
+    def __exit__(self, *exc) -> None:
+        for name, handler in self._old.items():
+            signal.signal(getattr(signal, name), handler)
 
 
 # ------------------------------------------------------------------------------- builders
@@ -318,11 +354,25 @@ def cmd_run(args) -> int:
 
     pipeline = Pipeline(cfg, ids=ids, recognize=recognize, calibrator=calibrator)
     source = CaptureSource(spec, max_fps=args.max_fps)
+    stop_requested = threading.Event()
+    exit_code = 0
+    stats: Counter[str] = Counter()
     log.info("watching %s", spec.label())
     try:
-        stats = process_stream(source, detector, pipeline, emit, max_frames=args.max_frames)
+        with _StopSignals(stop_requested):
+            process_stream(
+                _until_stopped(source, stop_requested),
+                detector,
+                pipeline,
+                emit,
+                max_frames=args.max_frames,
+                stats=stats,
+            )
     except KeyboardInterrupt:
-        stats = Counter()
+        stop_requested.set()
+    except EmbedError as err:
+        print(f"Error: {redact_url(str(err))}", file=sys.stderr)
+        exit_code = EXIT_DETECTOR_FAILED
     finally:
         source.close()
         stop.set()
@@ -330,13 +380,25 @@ def cmd_run(args) -> int:
             pump.join(timeout=10)
         if out_file is not None:
             out_file.close()
+    if exit_code == 0 and not stop_requested.is_set():
+        if spec.kind != "file" and args.max_frames is None:
+            log.error("the live source stopped giving pictures")
+            exit_code = EXIT_SOURCE_LOST
+    if stop_requested.is_set():
+        log.info("stop requested: finished cleanly")
     summary = dict(stats)
     summary["pipeline"] = dict(pipeline.stats)
     if sender is not None:
         summary["sender"] = dict(sender.stats)
         summary["unsent"] = len(sender)
+        if len(sender):
+            log.warning(
+                "%d event(s) could not be delivered before shutdown and are lost "
+                "(the queue is kept in memory only)",
+                len(sender),
+            )
     _print(summary)
-    return 0
+    return exit_code
 
 
 # --------------------------------------------------------------------------------- parser

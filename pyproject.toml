@@ -33,6 +33,7 @@ dev = [
   "pip-audit>=2.7",
   "shelfledger[vision]",
   "onnx>=1.15",
+  "pyyaml>=6",
 ]
 
 [project.scripts]
@@ -41,6 +42,9 @@ shelfledger-simulate = "shelfledger.simulator.cli:main"
 shelfledger-api = "shelfledger.api.cli:main"
 shelfledger-make-mfa-key = "shelfledger.api.cli:make_mfa_key"
 shelfledger-vision = "shelfledger.vision.cli:main"
+shelfledger-catalog = "shelfledger.ops.catalog:main"
+shelfledger-jobs = "shelfledger.ops.jobs:main"
+shelfledger-demo = "shelfledger.ops.demo:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]
@@ -50,7 +54,7 @@ shelfledger = ["api/static/*", "api/static/js/*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-pythonpath = ["."]
+pythonpath = ["."]  # lets tests import helpers as `tests.vision_scene`, as `pytest` alone does in CI
 addopts = "-ra"
 
 [tool.ruff]

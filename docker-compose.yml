@@ -1,4 +1,31 @@
-# Local development database. Credentials come from .env (see .env.example).
+# ShelfLedger on one machine: database, migrations, API and housekeeping jobs.
+#
+#   python -m shelfledger.ops.setup make-env      # once: writes .env with random secrets
+#   docker compose up -d --build                  # starts everything
+#   curl http://127.0.0.1:8000/readyz             # {"status":"ok"}
+#
+# Every secret comes from .env (never committed). The database and the API are published on
+# 127.0.0.1 only. The API container gets the app and identity roles, never the migration owner's
+# password; only the one-shot `migrate` container has that.
+# See docs/deploy.md for HTTPS, backups and the first admin.
+
+x-server: &server
+  build: .
+  image: shelfledger:local
+  restart: unless-stopped
+  read_only: true
+  tmpfs:
+    - /tmp
+  cap_drop:
+    - ALL
+  security_opt:
+    - no-new-privileges:true
+  init: true
+
+x-runtime-env: &runtime-env
+  APP_DATABASE_URL: postgresql://app_user:${APP_USER_PASSWORD:?set APP_USER_PASSWORD in .env}@postgres:5432/${POSTGRES_DB:?set POSTGRES_DB in .env}
+  IDENTITY_DATABASE_URL: postgresql://identity_user:${IDENTITY_USER_PASSWORD:?set IDENTITY_USER_PASSWORD in .env}@postgres:5432/${POSTGRES_DB}
+
 services:
   postgres:
     image: postgres:16
@@ -21,6 +48,56 @@ services:
       interval: 5s
       timeout: 5s
       retries: 10
+
+  migrate:
+    <<: *server
+    restart: "no"
+    command: ["alembic", "upgrade", "head"]
+    environment:
+      MIGRATION_DATABASE_URL: postgresql+psycopg://migration_owner:${MIGRATION_OWNER_PASSWORD:?set MIGRATION_OWNER_PASSWORD in .env}@postgres:5432/${POSTGRES_DB:?set POSTGRES_DB in .env}
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  api:
+    <<: *server
+    command: ["shelfledger-api"]
+    environment:
+      <<: *runtime-env
+      MFA_ENCRYPTION_KEY: ${MFA_ENCRYPTION_KEY:-}
+      SHELFLEDGER_MFA_REQUIRED: ${SHELFLEDGER_MFA_REQUIRED:-1}
+      # which proxy addresses may say who the real client is (see docs/deploy.md, HTTPS)
+      FORWARDED_ALLOW_IPS: ${FORWARDED_ALLOW_IPS:-127.0.0.1,::1}
+    ports:
+      - "127.0.0.1:8000:8000"
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8000/readyz', timeout=3).status == 200 else 1)"
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
+
+  jobs:
+    <<: *server
+    command: ["shelfledger-jobs", "--every", "300", "--audit-hour", "${AUDIT_HOUR_UTC:-18}", "--heartbeat", "/tmp/jobs.beat"]
+    environment:
+      <<: *runtime-env
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD", "shelfledger-jobs", "health", "--file", "/tmp/jobs.beat", "--max-age", "900"]
+      interval: 60s
+      timeout: 10s
+      retries: 3
+      start_period: 90s
 
 volumes:
   pgdata:

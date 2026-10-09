@@ -1,2 +1,8 @@
 # Shell scripts must keep LF endings, or they break inside the Linux container
 *.sh text eol=lf
+# The same for files that run on Linux: a Windows checkout must not turn their line ends into CRLF
+*.service text eol=lf
+Dockerfile text eol=lf
+.dockerignore text eol=lf
+docker-compose*.yml text eol=lf
+edge/*.example text eol=lf

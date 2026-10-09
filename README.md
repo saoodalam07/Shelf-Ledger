@@ -5,7 +5,12 @@ stock ledger that links unbilled shelf removals to a checkout (M3). Requirements
 (`docs/`). Alerts always say "review needed"; nothing ever charges or accuses a customer
 automatically.
 
-**Status: Task 13 (the camera side) done.** A program, `shelfledger-vision`, watches a camera or a
+**Status: Task 14 (deploy and demo) done.** `docker compose up` starts the database, the
+migrations, the API and the housekeeping jobs; `shelfledger-demo` fills a fake store you can click
+through; `shelfledger-catalog` loads your products and racks from a CSV; the camera has a systemd
+service. See "Deploy and demo (Task 14)" below and `docs/deploy.md`. The Docker image itself has
+**not been built on a machine with Docker yet** (details in `docs/deploy.md`). Before that, Task 13
+(the camera side): a program, `shelfledger-vision`, watches a camera or a
 video, follows people and packets, and sends the same signed events the simulator sends. It is
 built and tested on made-up scenes; **how accurate it is on your real shelves is not known until
 you measure it** with the tools in this repo (see "Camera side" below). Before that, Task 12
@@ -35,7 +40,8 @@ services/   reserved for the runnable service entry points (cart, shelf, ledger)
 src/shelfledger/simulator/  fake store, people and sensors, plus the referee
 simulator/  reserved for recorded scenario files
 src/shelfledger/vision/     camera side: detect, track, recognise, sign and send; measuring tools
-edge/       reserved for camera-computer packaging (Task 14)
+edge/       the camera computer: systemd unit and settings example
+src/shelfledger/ops/        catalog CSV tool, scheduled jobs, demo store, .env maker and checker
 web/        dashboards
 infra/      db init script, Alembic migrations
 tests/
@@ -575,7 +581,38 @@ used for nothing but `track_handoff`.
 - A packet is voted on for its first 40 frames (4 seconds at 10 per second); an early bad look
   stays bad. Several cameras are not joined together: each camera follows its own people.
 - The camera does not record video evidence. Cases show products and times, as before.
-- Nothing here runs a camera as a service yet (start-up, restarts, monitoring): Task 14.
+- Running a camera as a service (start-up, restarts, clean stop): see Task 14 below.
+
+## Deploy and demo (Task 14)
+
+Full walk-through: `docs/deploy.md`. In short:
+
+```bash
+python -m shelfledger.ops.setup make-env     # .env with random secrets (never printed)
+python -m shelfledger.ops.setup check-env    # finds mistakes without showing a secret
+docker compose up -d --build                 # postgres, migrate (once), api, jobs
+```
+
+| Command | What it does |
+| --- | --- |
+| `shelfledger-catalog import FILE --store S [--dry-run]` | products and racks from a CSV (`barcode,name,price,rack,opening_stock`); all or nothing; repeating a file changes nothing; a changed price is audited; the opening stock of an existing rack is never rewritten |
+| `shelfledger-catalog list --store S [--json]` | products with their `sku_id` and `lane_id`, for camera settings and photo folders |
+| `shelfledger-jobs [--every 300]` | delete old nonces, sessions and expired clip references; turn old unbilled units into review cases; daily stock audit once per UTC day. A failing step never blocks the others; SIGTERM ends it cleanly |
+| `shelfledger-demo` | needs `SHELFLEDGER_DEMO=1`; makes a new fake store, five users with random one-time-shown passwords, and tells a short camera story over the real signed API (an honest-looking trolley, a wrong-rack product, a pick that leaves without a bill) |
+| `shelfledger-vision run` (service) | stops cleanly on SIGTERM or Ctrl+C; exit code 0 stopped or recording ended, 2 wrong setup, 3 live source lost, 4 detector kept failing; `edge/shelfledger-camera.service` restarts on 3 and 4 only |
+
+What the files promise, checked by tests: the database and API are published on `127.0.0.1` only;
+only the one-shot `migrate` container knows the owner password; `api` and `jobs` run as an
+unprivileged user on a read-only file system with all capabilities dropped; no secret is written in
+a compose file or copied into the image; the demo switches (MFA off, demo on) exist only in
+`docker-compose.demo.yml`.
+
+**Honest limits.** `docker compose build` and the running containers were not run where this was
+written (no Docker daemon); `docker compose config`, the static checks and the same commands run
+natively against PostgreSQL were. The HTTPS proxy example, backup restore and the systemd unit on a
+real camera computer are untested. Camera events wait in memory only, so a crash loses the ones not
+yet delivered. Nothing here measures how well the camera recognises your products: that is still
+done with the tools under "Camera side".
 
 ## HTTP API
 
@@ -619,8 +656,7 @@ or future timestamps, a changed body and revoked devices are refused with one sa
 for devices), sign-in and per-device rate limits, CORS off by default, a safe `500` that names
 nothing.
 
-**Not yet:** a connection pool, an audit-read route, a POS route (OI-01), scheduled sweep and audit
-jobs (Task 14).
+**Not yet:** a connection pool, an audit-read route, a POS route (OI-01).
 
 ## Web app
 

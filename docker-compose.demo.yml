@@ -1,0 +1,11 @@
+# Demo override: two-step sign-in off and the demo command allowed. For a demo machine ONLY.
+#
+#   docker compose -f docker-compose.yml -f docker-compose.demo.yml up -d --build
+#   docker compose -f docker-compose.yml -f docker-compose.demo.yml exec api shelfledger-demo
+#
+# The demo adds fake users and fake data. Never use this file for a store you really run.
+services:
+  api:
+    environment:
+      SHELFLEDGER_MFA_REQUIRED: "0"
+      SHELFLEDGER_DEMO: "1"

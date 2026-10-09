@@ -1,0 +1,62 @@
+# ShelfLedger camera, as a systemd service on the camera computer.
+#
+# Install (as root), see docs/deploy.md for the whole walk-through:
+#   useradd --system --home-dir /var/lib/shelfledger-camera --create-home --shell /usr/sbin/nologin shelfcam
+#   python3 -m venv /opt/shelfledger-camera/venv && /opt/shelfledger-camera/venv/bin/pip install "/path/to/shelfledger[vision]"
+#   install -m 0640 -o root -g shelfcam camera.env /etc/shelfledger/camera.env
+#   cp shelfledger-camera.service /etc/systemd/system/ && systemctl daemon-reload
+#   systemctl enable --now shelfledger-camera
+#
+# Exit codes of `shelfledger-vision run` and what this unit does with them:
+#   0  stopped on request / a recording ended   -> not restarted
+#   2  wrong setup (config, key, model hash)    -> not restarted (it would fail the same way)
+#   3  the camera or stream stopped             -> restarted after RestartSec
+#   4  the detector kept failing                -> restarted after RestartSec
+# Events waiting to be sent live in memory only: a stop or crash loses the ones the server has
+# not yet received.
+
+[Unit]
+Description=ShelfLedger camera
+After=network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=600
+StartLimitBurst=10
+
+[Service]
+Type=simple
+User=shelfcam
+Group=shelfcam
+EnvironmentFile=/etc/shelfledger/camera.env
+ExecStart=/opt/shelfledger-camera/venv/bin/shelfledger-vision run \
+    --config ${CAMERA_CONFIG} \
+    --source-env CAMERA_SOURCE \
+    --detector ${DETECTOR_MODEL} --detector-sha256 ${DETECTOR_SHA256} \
+    --gallery ${GALLERY_FILE} --gallery-sha256 ${GALLERY_SHA256} \
+    $CAMERA_EXTRA_ARGS
+Restart=on-failure
+RestartSec=10
+RestartPreventExitStatus=2
+KillSignal=SIGTERM
+TimeoutStopSec=30
+
+# The camera computer is a small appliance: it may read its own files and talk to the network,
+# and nothing else.
+NoNewPrivileges=true
+PrivateTmp=true
+PrivateDevices=false
+SupplementaryGroups=video
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+RestrictNamespaces=true
+LockPersonality=true
+CapabilityBoundingSet=
+AmbientCapabilities=
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+SystemCallArchitectures=native
+
+[Install]
+WantedBy=multi-user.target
