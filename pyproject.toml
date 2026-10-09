@@ -19,11 +19,20 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+# the camera side (shelfledger-vision): pictures, tracking, models
+vision = [
+  "numpy>=1.26",
+  "scipy>=1.11",
+  "opencv-python-headless>=4.9",
+  "onnxruntime>=1.17",
+]
 dev = [
   "pytest>=8",
   "httpx2>=2",
   "ruff>=0.6",
   "pip-audit>=2.7",
+  "shelfledger[vision]",
+  "onnx>=1.15",
 ]
 
 [project.scripts]
@@ -31,6 +40,7 @@ shelfledger-bootstrap-admin = "shelfledger.identity.bootstrap:main"
 shelfledger-simulate = "shelfledger.simulator.cli:main"
 shelfledger-api = "shelfledger.api.cli:main"
 shelfledger-make-mfa-key = "shelfledger.api.cli:make_mfa_key"
+shelfledger-vision = "shelfledger.vision.cli:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]

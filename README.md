@@ -5,7 +5,11 @@ stock ledger that links unbilled shelf removals to a checkout (M3). Requirements
 (`docs/`). Alerts always say "review needed"; nothing ever charges or accuses a customer
 automatically.
 
-**Status: Task 12 (security hardening) done.** Managers and admins now sign in with a second step (a
+**Status: Task 13 (the camera side) done.** A program, `shelfledger-vision`, watches a camera or a
+video, follows people and packets, and sends the same signed events the simulator sends. It is
+built and tested on made-up scenes; **how accurate it is on your real shelves is not known until
+you measure it** with the tools in this repo (see "Camera side" below). Before that, Task 12
+(security hardening): managers and admins now sign in with a second step (a
 6-digit code from an authenticator app, with one-use recovery codes), admins can give a forgetful
 person a temporary password they must replace at first sign-in, and the identity service has its own
 database role, so a flaw in carts, cases, the ledger or alerts cannot read passwords, sessions,
@@ -13,8 +17,8 @@ device keys or two-step secrets. Before that, Task 11 (web screens): The HTTP AP
 reviewer, manager, floor staff and admin screens, in English and Roman Urdu. Behind it, the API: cashier, guard, reviewer,
 manager, staff and camera routes talk to the services over HTTP. Sign-in and roles are checked on every
 route, errors are safe (no secrets, no echoed input), cameras send signed events, and every route
-is tested for allowed roles, denied roles, bad input and wording. No camera, tracker or AI model
-yet: they report through the simulator and the signed device door.
+is tested for allowed roles, denied roles, bad input and wording. The camera side (Task 13) reports
+through the same signed device door as the simulator.
 
 ## Layout
 
@@ -30,7 +34,8 @@ src/shelfledger/api/static/ web app (plain ES modules, no build step), served at
 services/   reserved for the runnable service entry points (cart, shelf, ledger) in later tasks
 src/shelfledger/simulator/  fake store, people and sensors, plus the referee
 simulator/  reserved for recorded scenario files
-edge/       camera models (later)
+src/shelfledger/vision/     camera side: detect, track, recognise, sign and send; measuring tools
+edge/       reserved for camera-computer packaging (Task 14)
 web/        dashboards
 infra/      db init script, Alembic migrations
 tests/
@@ -494,6 +499,83 @@ The recognition rates are assumptions, not measurements: a real tracker's rate h
 on real video. No safety failures in any run. A found bug on the way: if only the new track were
 linked to the bill, the old track's units were reviewed at the exit even though the person had
 paid; the bill, put-backs and rack count now follow the whole visit, and tests cover each.
+
+## Camera side (Task 13)
+
+`shelfledger-vision` runs on the computer next to the camera. Pictures never leave it: the server
+only ever receives the small signed JSON events described under "HTTP API".
+
+```
+camera / video -> detector -> tracker -> pipeline -> signed queue -> POST /v1/device/events
+                  (your ONNX   (people,   (racks, trolley,   (retry, order,
+                   model)       packets)   lines, put-backs)   stale/poison drop)
+                                   packet crops -> embedder -> product gallery -> vote -> calibrated confidence
+```
+
+**What it reports.** A rack's count going up or down (`shelf_count`, naming the people standing
+close, never a face), a packet put back on its own rack (`put_back`), a packet on the wrong rack
+(`shelf_sighting` / `shelf_gone`), a packet going into or out of a trolley (`cart_add` /
+`cart_remove`), a person standing at a trolley handle (`cart_link_track`), a person crossing the
+exit or billing line (`line_crossing`), and a person found again after being lost (`track_handoff`).
+A person is a random ID from the server, asked for only when one is needed. There are no faces; the
+only thing kept about a person is a coarse clothing-colour fingerprint in memory for a few seconds,
+used for nothing but `track_handoff`.
+
+**Rules it never breaks** (each has tests):
+
+- Alerts say "review needed"; nothing here accuses anyone or charges anyone.
+- A line is only counted without a cashier looking when the confidence is 0.85 or more. Confidence
+  is *calibrated* (a 0.9 means about 9 in 10 were right on your own test photos), never above 0.99,
+  and a camera that was not calibrated is capped at 0.80, so it can never auto-bill.
+- If the picture and the rack disagree about a product, confidence goes down, never up.
+- Counts are frozen while a person stands in front of a rack, and a picture with nothing in it at
+  all is treated as a blind camera, not as "everything was taken".
+- A put-back is reported only when the camera is sure of the product *and* knows who did it.
+- Model and gallery files are pinned by SHA-256 and refused if they differ. The gallery has no
+  pickle. The device key file must be readable by its owner only; stream passwords are never
+  printed; only `https` servers are allowed (plain `http` for localhost only); redirects are
+  refused; replies are size-limited.
+- If the network is down, events wait in a bounded, ordered queue and are retried with a growing
+  pause. Events too old for the server are dropped, and an event the server refuses for good never
+  blocks the ones behind it. If the server cannot give person IDs, the camera keeps counting racks.
+
+**Set up, step by step.**
+
+1. Register the camera (admin screen or `POST /v1/admin/devices`) with a key made on the camera
+   computer: `shelfledger-vision keygen --out cam.pem` prints the public key to register.
+2. Write the settings file (zones for each rack, trolley and line, as fractions of the picture, 0 to 1).
+   See `docs/camera-config.example.json`; check it with `shelfledger-vision check-config --config cfg.json`.
+3. Take photos of each product, in folders named after the product's SKU ID, then
+   `shelfledger-vision enroll --photos photos/ --out gallery.npz` (it prints the SHA-256 to pin).
+4. Train/obtain a detector (ONNX) for **people and packets in your shop**. It is not shipped:
+   how well packets are found depends on your shelves. Pin it by SHA-256.
+5. Take *other* photos of the same products (put unknown products in a folder called `_unknown`),
+   then measure and calibrate:
+   `shelfledger-vision calibrate --gallery gallery.npz --photos train/ --out cal.json`,
+   then `shelfledger-vision eval-recognition --gallery gallery.npz --calibrator cal.json --photos test/`.
+   It exits with 1 if any product was named wrongly with 0.85+ confidence, or a stranger was named
+   with 0.85+ confidence. Do not go live until this is zero on photos the calibrator never saw.
+6. Rehearse on a recording without touching the server:
+   `shelfledger-vision run --config cfg.json --source clip.mp4 --detector det.onnx --detector-sha256 ... --gallery gallery.npz --calibrator cal.json --dry-run --out events.jsonl`.
+   Write down what really happened in the clip in the same format and run
+   `shelfledger-vision eval-events --truth truth.jsonl --predicted events.jsonl`: it reports, per kind
+   of event, how many were right, missed or invented, and how many lines would have been billed
+   with nobody looking although they were wrong (`wrong_auto_bills`, which must stay 0).
+7. Go live: `shelfledger-vision run ... --server https://your-server --key cam.pem` (the stream
+   address can come from an environment variable, `--source-env`, so it is not in the command line).
+
+**Limits you should know about.**
+
+- No accuracy number is claimed here. The tests use made-up scenes, made-up packets and stand-in
+  models, so they prove the logic (who is blamed, what is frozen, what is never auto-billed), not
+  how well a model sees your shop. Measure with steps 5 and 6.
+- The built-in product embedder (a colour grid) cannot tell apart two flavours of one brand, or a
+  look-alike packet you did not enrol. For a real shop use an ONNX image-embedding model
+  (`--onnx-model ... --onnx-sha256 ...`) and enrol every product, including look-alikes.
+- A packet is voted on for its first 40 frames (4 seconds at 10 per second); an early bad look
+  stays bad. Several cameras are not joined together: each camera follows its own people.
+- The camera does not record video evidence. Cases show products and times, as before.
+- Nothing here runs a camera as a service yet (start-up, restarts, monitoring): Task 14.
 
 ## HTTP API
 

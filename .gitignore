@@ -24,3 +24,8 @@ dist/
 # Local data
 pgdata/
 *.log
+
+# Big local files (models, recordings): keep out of git
+*.onnx
+*.mp4
+*.avi
