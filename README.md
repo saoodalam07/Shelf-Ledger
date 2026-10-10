@@ -42,6 +42,7 @@ simulator/  reserved for recorded scenario files
 src/shelfledger/vision/     camera side: detect, track, recognise, sign and send; measuring tools
 edge/       the camera computer: systemd unit and settings example
 src/shelfledger/ops/        catalog CSV tool, scheduled jobs, demo store, .env maker and checker
+src/shelfledger/testkit/    test kit: zone-drawing page, photo and truth-file helpers, detector training
 web/        dashboards
 infra/      db init script, Alembic migrations
 tests/
@@ -613,6 +614,31 @@ natively against PostgreSQL were. The HTTPS proxy example, backup restore and th
 real camera computer are untested. Camera events wait in memory only, so a crash loses the ones not
 yet delivered. Nothing here measures how well the camera recognises your products: that is still
 done with the tools under "Camera side".
+
+## Test kit (Task 15)
+
+Tools for trying the camera side on **your own phone video and photos**, with no server. Install
+the camera extras first: `pip install -e ".[vision]"`. Guides (start with the first):
+`docs/testkit/phone-video-guide.md`, `docs/testkit/photo-guide.md`, `docs/testkit/detector-guide.md`.
+
+| Command (`shelfledger-testkit ...`) | What it does |
+| --- | --- |
+| `products add "Dairy Milk" ...` / `products list` | the products you test with; each gets a fixed ID in `products.json` |
+| `video-check VIDEO` | size, frame rate, length and plain advice (portrait, small, slow); explains a file the computer cannot open |
+| `grab-frame VIDEO --at 2 --out frame.jpg` | one picture, decoded exactly as the camera side decodes it |
+| `zone-tool --frame frame.jpg --products products.json` | writes one offline HTML page: draw racks, the trolley opening and billing/exit lines on the picture, download `camera-config.json` (checked live with the same rules as `check-config`) |
+| `organize-photos --from DIR --out DIR` | folders named after products to folders named after product IDs; names HEIC, damaged or unmatched files instead of dropping them (exit 1) |
+| `check-overlap A B` | finds photos that sit in two sets (that would flatter a result) |
+| `truth-template` / `truth-build` / `truth-check` | write down what really happened in the video as a CSV; every wrong row is listed with its number; output is what `shelfledger-vision eval-events` reads |
+| `check-dataset` / `split-dataset` | check labelled pictures (YOLO format) or split a flat set without sharing a picture between train and validation |
+| `make-notebook` | the Colab notebook that trains the detector (copy in `docs/testkit/train-detector.ipynb`) |
+| `sha256 FILE` | the fingerprint to pin a model file |
+
+**Honest limits.** The zone page was tested in headless Chromium (its rules compared with the
+Python rules on random shapes) but not on an iPhone browser. The notebook's helper code is tested;
+the notebook was **not run on Colab**. The kit makes no accuracy claim: a short phone video with a
+few products is a smoke test, and the built-in colour comparison cannot tell look-alike flavours
+apart. `.onnx` files are git-ignored.
 
 ## HTTP API
 

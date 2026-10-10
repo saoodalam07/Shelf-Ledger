@@ -42,6 +42,7 @@ shelfledger-simulate = "shelfledger.simulator.cli:main"
 shelfledger-api = "shelfledger.api.cli:main"
 shelfledger-make-mfa-key = "shelfledger.api.cli:make_mfa_key"
 shelfledger-vision = "shelfledger.vision.cli:main"
+shelfledger-testkit = "shelfledger.testkit.cli:main"
 shelfledger-catalog = "shelfledger.ops.catalog:main"
 shelfledger-jobs = "shelfledger.ops.jobs:main"
 shelfledger-demo = "shelfledger.ops.demo:main"
@@ -50,7 +51,7 @@ shelfledger-demo = "shelfledger.ops.demo:main"
 where = ["src"]
 
 [tool.setuptools.package-data]
-shelfledger = ["api/static/*", "api/static/js/*"]
+shelfledger = ["api/static/*", "api/static/js/*", "testkit/static/*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
@@ -60,7 +61,8 @@ addopts = "-ra"
 [tool.ruff]
 line-length = 100
 target-version = "py311"
-extend-exclude = ["infra/migrations/script.py.mako"]
+# the Colab notebook is generated from src/shelfledger/testkit (and checked by a test), not hand-written
+extend-exclude = ["infra/migrations/script.py.mako", "docs/testkit/*.ipynb"]
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "B", "UP"]
