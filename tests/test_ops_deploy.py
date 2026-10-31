@@ -375,11 +375,14 @@ def test_systemd_accepts_the_unit_syntax():
         text=True,
         timeout=60,
     )
-    # the program path does not exist on a build machine; every other complaint is a real one
+    # the program path does not exist on a build machine; every other complaint about OUR unit is
+    # a real one (the machine's own system units may warn about newer systemd, that is not ours)
     other = [
         line
         for line in (result.stdout + result.stderr).splitlines()
-        if line.strip() and "is not executable" not in line and "No such file" not in line
+        if "shelfledger-camera" in line
+        and "is not executable" not in line
+        and "No such file" not in line
     ]
     assert not other, other
 
