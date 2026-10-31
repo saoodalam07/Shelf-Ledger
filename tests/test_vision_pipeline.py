@@ -1,10 +1,13 @@
 """The pipeline on scripted scenes: who did what, and what is (not) reported."""
 
+from datetime import UTC, datetime
+
 import numpy as np
 import pytest
 
+from shelfledger.vision import events as ev
 from shelfledger.vision.calibrate import Calibrator
-from shelfledger.vision.pipeline import Pipeline
+from shelfledger.vision.pipeline import Pipeline, crop_sharpness
 from tests.vision_scene import (
     FPS,
     LANE_1,
@@ -249,11 +252,118 @@ def test_what_is_already_in_the_basket_at_start_up_is_not_added():
     assert of(st, "cart_add") == [] and st.pipeline.stats["trolley_baseline"] == 2
 
 
-def test_an_item_that_appears_in_the_basket_with_nobody_near_is_not_claimed():
+def test_an_item_that_appears_in_the_basket_with_nobody_near_is_never_billed():
     st = Stage()
     st.run(3, lambda t: [])
     st.run(3, lambda t: [item(*TROLLEY, SKU_A)])
-    assert of(st, "cart_add") == [] and st.pipeline.stats["trolley_unexplained"] == 1
+    [line] = of(st, "cart_add")
+    # a line for the cashier to check: no product, no confidence, only a hint
+    assert "sku_id" not in line and line["confidence"] == 0.0
+    assert line["guess_sku_id"] == str(SKU_A)
+    assert st.pipeline.stats["trolley_unexplained"] == 1
+    assert st.pipeline.stats["cart_review_adds"] == 1
+
+
+def test_a_hand_that_was_there_a_moment_ago_still_explains_the_arrival():
+    st = Stage()
+    st.run(3, lambda t: [])
+    hand_at_basket = person(TROLLEY[0] - 0.06, TROLLEY[1] - 0.2, w=0.12, h=0.4)
+    st.run(1.0, lambda t: [hand_at_basket])  # the hand is seen next to the basket...
+    # ...is hidden (blur) as the packet lands, and the packet is steady a moment later
+    st.run(3, lambda t: [item(*TROLLEY, SKU_A)])
+    [line] = of(st, "cart_add")
+    # a hand was near, but the packet was never seen coming in from outside: a line to check
+    assert "sku_id" not in line and line["guess_sku_id"] == str(SKU_A)
+    assert st.pipeline.stats["trolley_unexplained"] == 0
+    assert st.pipeline.stats["trolley_born_inside"] == 1
+
+
+def test_a_hand_seen_long_ago_does_not_explain_it():
+    st = Stage()
+    st.run(1.0, lambda t: [person(TROLLEY[0] - 0.06, TROLLEY[1] - 0.2, w=0.12, h=0.4)])
+    st.run(5.0, lambda t: [])
+    st.run(3, lambda t: [item(*TROLLEY, SKU_A)])
+    [line] = of(st, "cart_add")
+    assert "sku_id" not in line
+
+
+def test_a_box_inside_a_packet_long_settled_in_the_basket_is_never_billed():
+    st = Stage()
+    st.run(3, lambda t: [item(*TROLLEY, SKU_A)])  # already there at start-up: the baseline
+    hand = person(TROLLEY[0] - 0.06, TROLLEY[1] - 0.2, w=0.12, h=0.4)
+    # a half-hidden packet shows up *inside* the settled one while a hand is near
+    st.run(3, lambda t: [hand, item(*TROLLEY, SKU_A), item(*TROLLEY, SKU_B, w=0.02, h=0.03)])
+    adds = of(st, "cart_add")
+    assert all("sku_id" not in a for a in adds)  # nothing reaches the bill by itself
+    assert st.pipeline.stats["trolley_stacked"] == 1
+
+
+def _remove(sku, t):
+    return ev.cart_remove(1, sku, 1, datetime.fromtimestamp(t, UTC))
+
+
+def _add(sku, t, conf=0.9):
+    return ev.cart_add(1, sku, 1, conf, sku, datetime.fromtimestamp(t, UTC))
+
+
+def test_a_removal_followed_at_once_by_the_same_product_going_in_is_a_flicker():
+    p = Stage().pipeline
+    assert p._through_ledger(10.0, [_remove(SKU_A, 10.0)]) == []  # held back for a moment
+    assert p._through_ledger(10.5, [_add(SKU_A, 10.5, 0.57)]) == []  # same product back: both gone
+    assert p._through_ledger(14.0, []) == []
+    assert p.stats["flicker_cancelled"] == 1
+
+
+def test_a_removal_nothing_contradicts_is_sent_after_the_hold_and_booked():
+    p = Stage().pipeline
+    p._through_ledger(5.0, [_add(SKU_A, 5.0)])
+    assert p.ledger[(1, str(SKU_A))] == 1
+    assert p._through_ledger(10.0, [_remove(SKU_A, 10.0)]) == []
+    [sent] = p._through_ledger(12.5, [])
+    assert sent.type == "cart_remove" and p.ledger[(1, str(SKU_A))] == 0
+
+
+def test_a_removal_of_one_product_is_not_cancelled_by_another_going_in():
+    p = Stage().pipeline
+    p._through_ledger(10.0, [_remove(SKU_A, 10.0)])
+    [added] = p._through_ledger(10.5, [_add(SKU_B, 10.5)])
+    assert added.type == "cart_add"
+    [sent] = p._through_ledger(13.0, [])
+    assert sent.type == "cart_remove"
+
+
+def test_the_removals_still_waiting_go_out_when_the_video_ends():
+    p = Stage().pipeline
+    p._through_ledger(10.0, [_remove(SKU_A, 10.0)])
+    assert [e.type for e in p.flush()] == ["cart_remove"] and p.flush() == []
+
+
+def test_a_new_box_over_a_packet_already_billed_with_the_same_name_is_not_billed_twice():
+    st = Stage()
+    pick_to(st, TROLLEY, rest=0.5)
+    assert [a["sku_id"] for a in of(st, "cart_add")] == [str(SKU_A)]
+    st.run(1.0, lambda t: [item(*TROLLEY, SKU_A)])  # it sits in the basket, seen every picture
+    # a second packet with the same name is carried in and lands right on top of it
+    leg = route((1.0, 3.0, SLOTS_1[1], TROLLEY))
+
+    def scene(t):
+        return with_carrier(t, leg(t), 1.0, 3.4, SKU_A) + [item(*TROLLEY, SKU_A)]
+
+    st.run(5.0, scene)
+    billed = [a for a in of(st, "cart_add") if "sku_id" in a]
+    assert len(billed) == 1
+    assert st.pipeline.stats["add_duplicate_overlap"] == 1
+
+
+def test_a_billed_packet_whose_box_slips_out_and_back_is_not_billed_again():
+    st = Stage()
+    pick_to(st, TROLLEY)
+    assert len(of(st, "cart_add")) == 1
+    pipe = st.pipeline
+    [tr] = [x for x in pipe._items.confirmed() if x.extra["it"].in_cart == 0]
+    out: list = []
+    pipe._enter_trolley(99.0, tr, tr.extra["it"], pipe.trolleys[0], out)  # it "comes in" again
+    assert out == [] and pipe.stats["reentry_not_added"] == 1
 
 
 def test_two_items_into_the_basket_make_two_separate_lines():
@@ -294,6 +404,22 @@ def test_an_item_carried_back_out_of_the_basket_is_removed_from_the_bill():
     assert len(of(st, "cart_add")) == 1
 
 
+def test_a_packet_still_mostly_inside_the_basket_does_not_count_as_taken_out():
+    from types import SimpleNamespace
+
+    from shelfledger.vision.types import Box
+
+    st = Stage()
+    st.run(1, lambda t: [])
+    trolley = st.pipeline.trolleys[0]
+    inside = SimpleNamespace(box=Box(0.70, 0.60, 0.80, 0.80))
+    half_out = SimpleNamespace(box=Box(0.55, 0.60, 0.67, 0.80))
+    outside = SimpleNamespace(box=Box(0.20, 0.60, 0.30, 0.80))
+    assert st.pipeline._mostly_inside(inside, trolley)
+    assert not st.pipeline._mostly_inside(half_out, trolley)
+    assert not st.pipeline._mostly_inside(outside, trolley)
+
+
 def test_a_removal_the_camera_is_only_half_sure_of_is_not_reported():
     st = Stage()
     settle(st, scene=lambda t: shelves(2, 3))  # the packet is first seen when it is picked up
@@ -328,6 +454,60 @@ def test_a_removal_the_camera_is_sure_of_is_reported_even_when_a_few_frames_are_
 
     st.run(10, scene)
     assert len(of(st, "cart_remove")) == 1
+
+
+def test_a_removal_is_named_from_the_pictures_taken_outside_not_from_inside():
+    # the box lived among the other packets as product A; what comes out in the hand is product B
+    st = Stage()
+    settle(st)
+    leg_in = route((1.0, 3.0, SLOTS_1[2], TROLLEY))
+    leg_out = route((6.0, 8.0, TROLLEY, OPEN_AIR))
+
+    def scene(t):
+        x, y = leg_in(t) if t < 5 else leg_out(t)
+        carried = 1.0 <= t < 3.4 or 5.8 <= t < 9
+        sku = SKU_A if t < 6.2 else SKU_B
+        return [item(x, y, sku)] + [holder_box(x, y)] * carried + lane1(2)
+
+    st.run(10, scene)
+    [rm] = of(st, "cart_remove")
+    assert rm["sku_id"] == str(SKU_B)
+
+
+def test_an_item_hardly_seen_outside_is_removed_under_the_name_it_had_inside():
+    st = Stage()
+    settle(st)
+    leg_in = route((1.0, 3.0, SLOTS_1[2], TROLLEY))
+    leg_out = route((6.0, 8.0, TROLLEY, OPEN_AIR))
+    left = []  # filled when the camera side has noticed the item left the basket
+    st.pipeline.trace = lambda kind, info: (
+        left.append(info) if kind == "zone" and info["from"] == ["trolley", 0] else None
+    )
+
+    def scene(t):
+        x, y = leg_in(t) if t < 5 else leg_out(t)
+        carried = 1.0 <= t < 3.4 or 5.8 <= t < 9
+        # out of the picture the moment the camera side has noticed it left the basket
+        return ([] if left else [item(x, y, SKU_A)]) + [holder_box(x, y)] * carried + lane1(2)
+
+    st.run(12, scene)
+    [rm] = of(st, "cart_remove")
+    assert rm["sku_id"] == str(SKU_A)
+
+
+def test_an_item_that_goes_back_into_the_basket_before_it_is_settled_was_never_removed():
+    st = Stage()
+    settle(st)
+    leg_in = route((1.0, 3.0, SLOTS_1[2], TROLLEY))
+    out_and_back = route((6.0, 6.5, TROLLEY, OPEN_AIR), (6.5, 7.0, OPEN_AIR, TROLLEY))
+
+    def scene(t):
+        x, y = leg_in(t) if t < 5 else out_and_back(t)
+        carried = 1.0 <= t < 3.4 or 5.8 <= t < 7.4
+        return [item(x, y, SKU_A)] + [holder_box(x, y)] * carried + lane1(2)
+
+    st.run(10, scene)
+    assert of(st, "cart_remove") == [] and len(of(st, "cart_add")) == 1
 
 
 def test_standing_at_the_handle_ties_the_person_to_the_trolley_once():
@@ -700,3 +880,409 @@ def test_a_clothing_reading_that_fails_later_does_not_forget_the_good_one():
 
     st.run(8.0, scene)
     assert len(of(st, "track_handoff")) == 1
+
+
+def _no_ids(x):
+    """Person-track ids are random per run; everything else must match."""
+    if isinstance(x, dict):
+        return {k: ("-" if k == "track_id" else _no_ids(v)) for k, v in x.items()}
+    if isinstance(x, list):
+        return [_no_ids(v) for v in x]
+    return x
+
+
+def test_the_trace_hook_shows_the_votes_behind_an_add_and_changes_nothing():
+    plain = Stage()
+    pick_to(plain, TROLLEY)
+    traced = Stage()
+    seen = []
+    traced.pipeline.trace = lambda kind, info: seen.append((kind, dict(info)))
+    pick_to(traced, TROLLEY)
+    assert [_no_ids(e.payload) for e in traced.events] == [_no_ids(e.payload) for e in plain.events]
+    kinds = {k for k, _ in seen}
+    assert {"vote", "cart_add", "track", "zone"} <= kinds
+    [add] = [i for k, i in seen if k == "cart_add"]
+    assert add["frames_voted"] >= 1 and str(SKU_A) in add["votes"]
+    assert add["confidence"] >= 0.85 and "track" in add and "t" in add
+
+
+def test_the_trace_hook_reports_an_item_that_appeared_with_nobody_near():
+    st = Stage()
+    seen = []
+    st.pipeline.trace = lambda kind, info: seen.append((kind, dict(info)))
+    st.run(3, lambda t: [])
+    st.run(3, lambda t: [item(*TROLLEY, SKU_A)])
+    [row] = [i for k, i in seen if k == "unexplained"]
+    assert row["frames_voted"] >= 1 and str(SKU_A) in row["votes"] and "t" in row
+
+
+def test_an_item_first_seen_inside_the_basket_is_named_as_a_hint_but_not_billed():
+    """It is born in the basket, so nobody saw it come in: the add waits for a few pictures to
+    name it, and goes to the cashier as a line to check."""
+    st = Stage()
+    settle(st)
+    st.run(3, lambda t: shelves() + [item(*TROLLEY, SKU_B), holder_box(*TROLLEY)])
+    [add] = of(st, "cart_add")
+    assert "sku_id" not in add and add["guess_sku_id"] == str(SKU_B)
+    assert st.pipeline.stats["cart_review_adds"] == 1
+
+
+def test_an_item_seen_in_the_basket_for_a_blink_is_still_added_when_it_vanishes():
+    st = Stage()
+    settle(st)
+    st.run(0.5, lambda t: shelves() + [item(*TROLLEY, SKU_B), holder_box(*TROLLEY)])
+    st.run(4, lambda t: shelves())  # gone before it settled; the track ends
+    assert len(of(st, "cart_add")) == 1
+
+
+# ===================================================================== a trolley that moves
+
+
+def basket(x1, y1, x2, y2, score=0.9):
+    from shelfledger.vision.types import Box, Detection
+
+    return Detection(Box(x1, y1, x2, y2), "trolley", score)
+
+
+def zone_at(stage, x, y):
+    from shelfledger.vision.types import Box
+
+    return stage.pipeline._zone_of(Box(x - 0.02, y - 0.02, x + 0.02, y + 0.02))
+
+
+def test_a_basket_box_that_swallows_what_is_beside_it_is_ignored_for_a_while():
+    st = Stage()
+    st.run(2.0, lambda t: [basket(0.05, 0.25, 0.45, 0.95)])
+    beside = (0.60, 0.50)  # a packet on the table next to the basket
+    assert zone_at(st, *beside) is None
+    st.run(1.0, lambda t: [basket(0.05, 0.25, 0.80, 0.95)])  # a box that took the packet in
+    assert zone_at(st, *beside) is None
+    assert st.pipeline.stats["trolley_box_rejected"] > 0
+
+
+def test_a_basket_that_really_became_bigger_is_followed_after_a_while():
+    st = Stage()
+    st.run(2.0, lambda t: [basket(0.05, 0.25, 0.45, 0.95)])
+    st.run(4.0, lambda t: [basket(0.05, 0.10, 0.80, 0.99)])  # the camera came closer
+    assert zone_at(st, 0.60, 0.50) == ("trolley", 0)
+
+
+def test_the_detected_trolley_carries_its_opening_along():
+    st = Stage()
+    spot = (0.80, 0.35)  # above the drawn opening (it starts at y = 0.55)
+    assert zone_at(st, *spot) is None
+    st.run(1.0, lambda t: [basket(0.65, 0.25, 0.95, 0.65)])  # the basket was moved up
+    assert zone_at(st, *spot) == ("trolley", 0)
+
+
+def test_a_hidden_trolley_keeps_its_last_place_for_a_while_then_the_drawn_one_returns():
+    st = Stage()
+    st.run(1.0, lambda t: [basket(0.65, 0.25, 0.95, 0.65)])
+    st.run(1.0, lambda t: [])  # a hand covers it: still there
+    assert zone_at(st, 0.80, 0.35) == ("trolley", 0)
+    st.run(6.0, lambda t: [])  # not seen for good
+    assert zone_at(st, 0.80, 0.35) is None
+    assert zone_at(st, 0.80, 0.78) == ("trolley", 0)  # the drawn opening is used again
+
+
+def test_a_weak_trolley_detection_is_ignored():
+    st = Stage()
+    st.run(1.0, lambda t: [basket(0.65, 0.25, 0.95, 0.65, score=0.3)])
+    assert zone_at(st, 0.80, 0.35) is None
+
+
+def test_a_trolley_box_far_from_any_configured_trolley_is_not_taken():
+    st = Stage()
+    st.run(1.0, lambda t: [basket(0.02, 0.02, 0.12, 0.12)])
+    assert zone_at(st, 0.07, 0.07) is None
+
+
+def test_the_trolley_opening_follows_smoothly_and_is_traced():
+    st = Stage()
+    rows = []
+    st.pipeline.trace = lambda kind, info: rows.append((kind, info))
+    st.run(1.0, lambda t: [basket(0.65, 0.25, 0.95, 0.65)])
+    st.run(1.0, lambda t: [basket(0.65, 0.26, 0.95, 0.66)])
+    baskets = [i for k, i in rows if k == "basket"]
+    assert baskets and baskets[0]["trolley"] == 0 and len(baskets[0]["poly"]) == 4
+
+
+# ===================================================================== a track that jumps
+
+
+def the_guess(stage):
+    [tr] = stage.pipeline._items.confirmed()
+    return tr.extra["it"].voter.decide().guess_sku_id
+
+
+def test_a_track_that_turns_into_another_packet_is_named_afresh():
+    st = Stage()
+    spot = SLOTS_2[0]
+    st.run(4.0, lambda t: [item(*spot, SKU_A)])  # a long, well-named life as product A
+    assert the_guess(st) == SKU_A
+    st.run(2.0, lambda t: [item(*spot, SKU_B)])  # the same box now shows product B
+    assert the_guess(st) == SKU_B
+    assert st.pipeline.stats["identity_switches"] == 1
+
+
+def test_one_odd_picture_does_not_rename_a_track():
+    st = Stage()
+    spot = SLOTS_2[0]
+    st.run(4.0, lambda t: [item(*spot, SKU_A)])
+    st.run(1 / FPS, lambda t: [item(*spot, SKU_B)])  # a single frame of something else
+    st.run(2.0, lambda t: [item(*spot, SKU_A)])
+    assert the_guess(st) == SKU_A and st.pipeline.stats["identity_switches"] == 0
+
+
+def test_a_weak_disagreement_does_not_rename_a_track():
+    st = Stage()
+    spot = SLOTS_2[0]
+    st.run(4.0, lambda t: [item(*spot, SKU_A)])
+    st.run(3.0, lambda t: [item(*spot, SKU_B, sim=0.65)])  # B, but only just alike
+    assert the_guess(st) == SKU_A and st.pipeline.stats["identity_switches"] == 0
+
+
+# ===================================================================== blurred pictures
+
+
+def _sharp_crop():
+    rng = np.random.default_rng(1)
+    return rng.integers(0, 255, (60, 80, 3), dtype=np.uint8)  # a lot of detail
+
+
+def _blurred_crop():
+    import cv2
+
+    return cv2.GaussianBlur(_sharp_crop(), (0, 0), 6)
+
+
+def test_sharpness_tells_a_sharp_picture_from_a_blurred_one_whatever_its_size():
+    sharp, blurred = crop_sharpness(_sharp_crop()), crop_sharpness(_blurred_crop())
+    assert sharp > 10 * max(blurred, 1.0)
+    assert crop_sharpness(None) == 0.0
+    big = np.kron(_sharp_crop(), np.ones((4, 4, 1), np.uint8))  # same picture, 4 times larger
+    assert crop_sharpness(big) > 10 * max(blurred, 1.0)
+
+
+def _stage_with_crops(limit, crop, patience=6):
+    st = Stage(cfg=config(min_sharpness=limit, blur_patience=patience))
+    return st, crop
+
+
+def _run_packet(st, crop, seconds=2.0):
+    def scene(t):
+        d = item(*SLOTS_1[0], SKU_A)
+        return [type(d)(d.box, d.role, d.score, crop=crop, hint=d.hint)]
+
+    st.run(seconds, scene)
+
+
+def test_blurred_pictures_are_not_used_to_name_a_packet_that_has_sharp_ones():
+    st = Stage(cfg=config(min_sharpness=40.0, blur_patience=60))
+    _run_packet(st, _blurred_crop())
+    [tr] = st.pipeline._items.confirmed()
+    assert tr.extra["it"].voter.frames == 0 and st.pipeline.stats["blurry_skipped"] > 0
+    _run_packet(st, _sharp_crop(), seconds=1.0)
+    assert tr.extra["it"].voter.frames > 0
+
+
+def test_a_packet_that_is_never_sharp_is_still_named_after_a_while():
+    st = Stage(cfg=config(min_sharpness=40.0, blur_patience=3))
+    _run_packet(st, _blurred_crop(), seconds=2.0)
+    [tr] = st.pipeline._items.confirmed()
+    assert tr.extra["it"].voter.frames > 0 and st.pipeline.stats["blurry_used_anyway"] > 0
+
+
+def test_with_the_limit_off_every_picture_is_used():
+    st = Stage()
+    _run_packet(st, _blurred_crop(), seconds=1.0)
+    [tr] = st.pipeline._items.confirmed()
+    assert tr.extra["it"].voter.frames > 5 and "blurry_skipped" not in st.pipeline.stats
+
+
+# ===================================================================== crowded pictures
+
+
+def _two_packets(st, seconds=2.0, gap=0.02):
+    """Two packets side by side, `gap` apart; the left one is looked at."""
+
+    def scene(t):
+        a = item(0.40, 0.5, SKU_A)
+        b = item(0.40 + 0.08 + gap, 0.5, SKU_B)
+        return [a, b]
+
+    st.run(seconds, scene)
+
+
+def test_a_packet_covered_by_a_neighbour_is_not_named_from_that_picture():
+    st = Stage(cfg=config(max_crowding=0.3, crowd_patience=60))
+    st.run(
+        1.0,
+        lambda t: [item(0.40, 0.5, SKU_A), item(0.43, 0.5, SKU_B)],  # boxes overlap a lot
+    )
+    assert st.pipeline.stats["crowded_skipped"] > 0
+    assert all(tr.extra["it"].voter.frames == 0 for tr in st.pipeline._items.confirmed())
+
+
+def test_packets_that_only_touch_are_named_as_usual():
+    st = Stage(cfg=config(max_crowding=0.3, crowd_patience=60))
+    st.run(1.0, lambda t: [item(0.30, 0.5, SKU_A), item(0.60, 0.5, SKU_B)])
+    assert "crowded_skipped" not in st.pipeline.stats
+    assert all(tr.extra["it"].voter.frames > 0 for tr in st.pipeline._items.confirmed())
+
+
+def test_a_packet_that_is_never_alone_is_still_named_after_a_while():
+    st = Stage(cfg=config(max_crowding=0.3, crowd_patience=2))
+    st.run(2.0, lambda t: [item(0.40, 0.5, SKU_A), item(0.43, 0.5, SKU_B)])
+    assert st.pipeline.stats["crowded_used_anyway"] > 0
+    assert any(tr.extra["it"].voter.frames > 0 for tr in st.pipeline._items.confirmed())
+
+
+# ===================================================================== lost on the way in
+
+
+def _held_then_inside(st, *, gap=0.4, inside_sku=SKU_A, held_sku=SKU_A):
+    """A packet is held by a hand outside the basket, its track vanishes for `gap` seconds, and a
+    packet shows up inside the basket (a different place, so the tracker cannot join the two)."""
+    st.run(3, lambda t: [])
+    hand_pos = (0.30, 0.45)
+    st.run(1.0, lambda t: [holder_box(*hand_pos), item(*hand_pos, held_sku)])
+    st.run(gap, lambda t: [])
+    hand = holder_box(TROLLEY[0], TROLLEY[1] - 0.1)
+    st.run(2.5, lambda t: [hand, item(*TROLLEY, inside_sku)])
+
+
+def test_a_packet_whose_track_was_lost_on_the_way_in_is_still_billed():
+    st = Stage()
+    _held_then_inside(st)
+    adds = of(st, "cart_add")
+    assert len(adds) == 1 and adds[0].get("sku_id") == str(SKU_A)
+    assert st.pipeline.stats["rescued_from_outside"] == 1
+
+
+def test_a_different_product_inside_is_not_explained_by_the_one_that_vanished():
+    st = Stage()
+    _held_then_inside(st, inside_sku=SKU_B)
+    assert all("sku_id" not in a for a in of(st, "cart_add"))
+    assert "rescued_from_outside" not in st.pipeline.stats
+
+
+def test_a_packet_that_vanished_long_ago_does_not_explain_a_new_one_inside():
+    st = Stage()
+    _held_then_inside(st, gap=4.0)
+    assert all("sku_id" not in a for a in of(st, "cart_add"))
+
+
+def test_one_vanished_packet_explains_only_one_packet_inside():
+    st = Stage()
+    _held_then_inside(st)
+    hand = holder_box(TROLLEY[0] + 0.05, TROLLEY[1] - 0.1)
+    st.run(2.5, lambda t: [hand, item(TROLLEY[0] + 0.05, TROLLEY[1], SKU_A, w=0.04, h=0.06)])
+    billed = [a for a in of(st, "cart_add") if "sku_id" in a]
+    assert len(billed) == 1
+
+
+def test_with_the_rule_switched_off_nothing_is_rescued():
+    st = Stage(cfg=config(vanish_link_s=0.0))
+    _held_then_inside(st)
+    assert all("sku_id" not in a for a in of(st, "cart_add"))
+
+
+def test_a_packet_carried_across_the_picture_counts_even_when_no_hand_was_found():
+    st = Stage()
+    st.run(3, lambda t: [])
+    st.run(1.0, lambda t: [item(0.2 + 0.4 * t, 0.45, SKU_A)])  # carried far, hand not detected
+    st.run(0.4, lambda t: [])
+    hand = holder_box(TROLLEY[0], TROLLEY[1] - 0.1)
+    st.run(2.5, lambda t: [hand, item(*TROLLEY, SKU_A)])
+    billed = [a for a in of(st, "cart_add") if "sku_id" in a]
+    assert len(billed) == 1 and st.pipeline.stats["rescued_from_outside"] == 1
+
+
+def test_a_packet_that_only_stood_still_is_not_counted_as_carried():
+    st = Stage()
+    st.run(3, lambda t: [])
+    st.run(1.0, lambda t: [item(0.30, 0.45, SKU_A)])  # never moved, no hand
+    st.run(0.4, lambda t: [])
+    hand = holder_box(TROLLEY[0], TROLLEY[1] - 0.1)
+    st.run(2.5, lambda t: [hand, item(*TROLLEY, SKU_A)])
+    assert all("sku_id" not in a for a in of(st, "cart_add"))
+
+
+def test_a_packet_carried_in_during_the_first_seconds_is_not_taken_for_one_already_there():
+    st = Stage()  # no quiet start: the packet is carried in while the camera is still warming up
+    st.run(1.0, lambda t: [item(0.2 + 0.4 * t, 0.45, SKU_A)])
+    st.run(0.3, lambda t: [])
+    hand = holder_box(TROLLEY[0], TROLLEY[1] - 0.1)
+    st.run(2.5, lambda t: [hand, item(*TROLLEY, SKU_A)])
+    billed = [a for a in of(st, "cart_add") if "sku_id" in a]
+    assert len(billed) == 1 and "trolley_baseline" not in st.pipeline.stats
+
+
+def test_a_packet_lost_at_the_basket_rim_before_it_settled_explains_the_one_inside():
+    st = Stage()
+    st.run(3, lambda t: [])
+    hand = holder_box(TROLLEY[0], TROLLEY[1] - 0.1)
+
+    def arriving(t):  # carried across above the basket, then dipped into the opening
+        x = 0.5 + 0.3 * min(1.0, t / 1.0)
+        y = 0.45 + 0.18 * max(0.0, (t - 1.0) / 0.25)
+        return [hand, item(x, y, SKU_A)]
+
+    st.run(1.25, arriving)  # inside the opening for less than the time a move needs to count
+    st.run(0.3, lambda t: [])
+    st.run(2.5, lambda t: [hand, item(TROLLEY[0] + 0.04, TROLLEY[1], SKU_A)])
+    billed = [a for a in of(st, "cart_add") if "sku_id" in a]
+    assert len(billed) == 1 and st.pipeline.stats["rescued_from_outside"] == 1
+
+
+def test_a_name_that_is_not_sure_enough_is_never_rescued_into_a_bill():
+    st = Stage(cfg=config(vanish_min_confidence=0.999))
+    _held_then_inside(st)
+    assert all("sku_id" not in a for a in of(st, "cart_add"))
+    assert st.pipeline.stats["rescue_not_sure_enough"] == 1
+
+
+def _out_and_back_scene():
+    leg_in = route((1.0, 3.0, SLOTS_1[2], TROLLEY))
+    leg_out = route((6.0, 8.0, TROLLEY, OPEN_AIR))
+
+    def scene(t):
+        x, y = leg_in(t) if t < 5 else leg_out(t)
+        carried = 1.0 <= t < 3.4 or 5.8 <= t < 9
+        return [item(x, y, SKU_A)] + [holder_box(x, y)] * carried + lane1(2)
+
+    return scene
+
+
+def test_a_removal_that_names_the_product_that_was_billed_needs_less_certainty():
+    st = Stage(cfg=config(remove_min_confidence=0.99))  # nothing outside is ever that sure
+    settle(st)
+    st.run(10, _out_and_back_scene())
+    [rm] = of(st, "cart_remove")
+    assert rm["sku_id"] == str(SKU_A)
+
+
+def test_a_removal_naming_another_product_than_the_billed_one_still_needs_full_certainty():
+    st = Stage(cfg=config(remove_min_confidence=0.99))
+    settle(st)
+    leg_in = route((1.0, 3.0, SLOTS_1[2], TROLLEY))
+    leg_out = route((6.0, 8.0, TROLLEY, OPEN_AIR))
+
+    def scene(t):
+        x, y = leg_in(t) if t < 5 else leg_out(t)
+        carried = 1.0 <= t < 3.4 or 5.8 <= t < 9
+        sku = SKU_A if t < 6.2 else SKU_B
+        return [item(x, y, sku)] + [holder_box(x, y)] * carried + lane1(2)
+
+    st.run(10, scene)
+    assert of(st, "cart_remove") == []
+
+
+def test_a_packet_the_camera_is_hardly_sure_of_is_shown_as_unknown_not_by_a_name():
+    st = Stage(calibrator=Calibrator([0.0, 1.0], [0.0, 0.4]))  # nothing is ever more than 0.4
+    st.run(3, lambda t: [])
+    hand = holder_box(TROLLEY[0], TROLLEY[1] - 0.1)
+    st.run(3, lambda t: [hand, item(*TROLLEY, SKU_A)])
+    lines = of(st, "cart_add")
+    assert lines and all("guess_sku_id" not in a and "sku_id" not in a for a in lines)
