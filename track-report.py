@@ -1,5 +1,6 @@
 """Shows, for the last live run, where each packet's track started and ended.
 Run from the shelfledger folder after a live run:  python track-report.py"""
+
 import json
 from collections import OrderedDict
 from pathlib import Path
@@ -35,6 +36,14 @@ print("what the system decided, in order:")
 for line in path.read_text(encoding="utf-8").splitlines():
     r = json.loads(line)
     kind = r.get("kind")
-    if kind in ("lost", "birth_inside", "rescue_try", "cart_add", "unexplained", "remove_try", "zone"):
+    if kind in (
+        "lost",
+        "birth_inside",
+        "rescue_try",
+        "cart_add",
+        "unexplained",
+        "remove_try",
+        "zone",
+    ):
         body = {k: v for k, v in r.items() if k not in ("kind", "votes", "crop")}
         print(f"  {kind:<13} {body}")
