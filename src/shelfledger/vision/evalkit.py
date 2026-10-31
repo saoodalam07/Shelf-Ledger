@@ -196,6 +196,37 @@ def make_tracks(
     return tracks
 
 
+def wrong_photos(root: Path, recognizer: Recognizer) -> tuple[list[dict], dict[UUID, int]]:
+    """Every photo (one at a time, no voting) whose best match is not its own product.
+    Returns the wrong ones (path, truth, guess, similarity to the guess and to the truth) and how
+    many photos each product had in all. Folders as in `make_tracks`; `_unknown` is skipped."""
+    wrong: list[dict] = []
+    totals: dict[UUID, int] = {}
+    for folder in sorted(p for p in root.iterdir() if p.is_dir()):
+        try:
+            truth = UUID(folder.name)
+        except ValueError:
+            continue
+        images = [(p, read_photo(p)) for p in photo_paths(folder)]
+        images = [(p, im) for p, im in images if im is not None]
+        totals[truth] = len(images)
+        ranked = recognizer.recognize([im for _p, im in images])
+        for (path, _im), candidates in zip(images, ranked, strict=True):
+            if not candidates or candidates[0][0] == truth:
+                continue
+            own = next((sim for sku, sim in candidates if sku == truth), None)
+            wrong.append(
+                {
+                    "path": path,
+                    "truth": truth,
+                    "guess": candidates[0][0],
+                    "guess_similarity": candidates[0][1],
+                    "truth_similarity": own,
+                }
+            )
+    return wrong, totals
+
+
 # --------------------------------------------------------------------------------- events
 
 

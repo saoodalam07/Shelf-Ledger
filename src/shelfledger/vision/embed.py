@@ -12,12 +12,15 @@ Both return unit-length vectors, so a dot product is the cosine similarity.
 from __future__ import annotations
 
 import hashlib
+import logging
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Protocol
 
 import cv2
 import numpy as np
+
+log = logging.getLogger(__name__)
 
 MAX_CROP_SIDE = 4096
 MIN_CROP_SIDE = 4
@@ -41,6 +44,45 @@ def unit(vectors: np.ndarray) -> np.ndarray:
     norms = np.linalg.norm(vectors, axis=1, keepdims=True)
     norms[norms == 0] = 1.0
     return (vectors / norms).astype(np.float32)
+
+
+def onnx_providers(gpu: bool) -> list[str]:
+    """The onnxruntime providers to try, best first. With `gpu` the NVIDIA card (CUDA) is tried
+    first, then DirectML (any Windows GPU), and the processor is always the last resort, so a
+    machine without a usable card still runs, only slower."""
+    if not gpu:
+        return ["CPUExecutionProvider"]
+    import onnxruntime as ort
+
+    preload = getattr(ort, "preload_dlls", None)
+    if preload is not None:  # newer onnxruntime-gpu: finds the CUDA files installed by pip
+        try:
+            preload()
+        except Exception:  # noqa: BLE001 - a missing file is reported by the session below
+            log.debug("preload_dlls failed", exc_info=True)
+    have = set(ort.get_available_providers())
+    chosen = [p for p in ("CUDAExecutionProvider", "DmlExecutionProvider") if p in have]
+    return [*chosen, "CPUExecutionProvider"]
+
+
+def make_session(path: Path, *, gpu: bool, what: str):
+    """An onnxruntime session; says in the log where it really runs when a GPU was asked for."""
+    import onnxruntime as ort
+
+    opts = ort.SessionOptions()
+    opts.log_severity_level = 3
+    session = ort.InferenceSession(str(path), sess_options=opts, providers=onnx_providers(gpu))
+    if gpu:
+        used = session.get_providers()[0]
+        if used == "CPUExecutionProvider":
+            log.warning(
+                "%s: a GPU was asked for but is not usable here, it runs on the processor "
+                "(see the GPU setup steps)",
+                what,
+            )
+        else:
+            log.info("%s runs on %s", what, used)
+    return session
 
 
 class Embedder(Protocol):
@@ -120,6 +162,23 @@ def file_sha256(path: Path, limit: int = MAX_MODEL_BYTES) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
+def _fit(crop: np.ndarray, size: int, pad_square: bool) -> np.ndarray:
+    """The crop at size x size. Stretching squeezes a tall, narrow packet into a square, and how
+    much depends on its shape in the picture; padding keeps its proportions (grey around it)."""
+    if not pad_square:
+        return cv2.resize(crop, (size, size))
+    h, w = crop.shape[:2]
+    scale = size / max(h, w)
+    nw, nh = max(1, round(w * scale)), max(1, round(h * scale))
+    small = cv2.resize(
+        crop, (nw, nh), interpolation=cv2.INTER_AREA if scale < 1 else cv2.INTER_LINEAR
+    )
+    canvas = np.full((size, size, 3), 124, np.uint8)  # about the ImageNet mean colour
+    y, x = (size - nh) // 2, (size - nw) // 2
+    canvas[y : y + nh, x : x + nw] = small
+    return canvas
+
+
 class OnnxEmbedder:
     """An image-embedding network in ONNX form. `sha256` is required: a model file that is not
     the one you pinned is never loaded. Input is one RGB picture resized to `size` x `size`,
@@ -135,19 +194,15 @@ class OnnxEmbedder:
         std: tuple[float, float, float] = (0.229, 0.224, 0.225),
         name: str | None = None,
         batch: int = 16,
+        pad_square: bool = False,
+        gpu: bool = False,
     ) -> None:
-        import onnxruntime as ort  # imported late: only the people who use ONNX need it
-
         p = Path(path)
         if file_sha256(p) != sha256.lower():
             raise EmbedError("The model file does not match its pinned SHA-256.")
         if not 16 <= size <= 1024 or not 1 <= batch <= 64:
             raise EmbedError("Unusable model size or batch.")
-        opts = ort.SessionOptions()
-        opts.log_severity_level = 3
-        self._session = ort.InferenceSession(
-            str(p), sess_options=opts, providers=["CPUExecutionProvider"]
-        )
+        self._session = make_session(p, gpu=gpu, what="the recognition model")
         inputs = self._session.get_inputs()
         if len(inputs) != 1:
             raise EmbedError("The embedding model must have exactly one input.")
@@ -156,7 +211,9 @@ class OnnxEmbedder:
         self._mean = np.array(mean, dtype=np.float32).reshape(1, 3, 1, 1)
         self._std = np.array(std, dtype=np.float32).reshape(1, 3, 1, 1)
         self._batch = batch
-        self.name = name or f"onnx-{sha256[:12]}"
+        self._pad = pad_square
+        # a gallery made one way must never be read the other way, so the way is in the name
+        self.name = name or f"onnx-{sha256[:12]}" + ("-pad" if pad_square else "")
         probe = self._run(np.zeros((1, 3, size, size), dtype=np.float32))
         self.dim = int(probe.shape[1])
 
@@ -174,7 +231,7 @@ class OnnxEmbedder:
         for start in range(0, len(crops), self._batch):
             chunk = []
             for crop in crops[start : start + self._batch]:
-                img = cv2.resize(check_crop(crop), (self._size, self._size))
+                img = _fit(check_crop(crop), self._size, self._pad)
                 chunk.append(cv2.cvtColor(img, cv2.COLOR_BGR2RGB).transpose(2, 0, 1))
             tensor = (np.stack(chunk).astype(np.float32) / 255.0 - self._mean) / self._std
             parts.append(self._run(tensor))

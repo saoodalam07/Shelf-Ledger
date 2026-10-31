@@ -22,6 +22,14 @@ def _key(name: str) -> str:
     return name.casefold()
 
 
+def slug(name: str) -> str:
+    """A product name as the short, safe class name a detector is trained with: lower case,
+    letters and digits, words joined by a dash ("Nimcos Salty Sticks" -> "nimcos-salty-sticks")."""
+    import re
+
+    return re.sub(r"[^a-z0-9]+", "-", name.casefold()).strip("-")
+
+
 def load_products(path: str | Path) -> dict[str, UUID]:
     """name -> ID, in the order they were added."""
     p = Path(path)

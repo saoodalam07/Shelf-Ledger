@@ -7,10 +7,11 @@ import math
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Literal
+from uuid import UUID
 
 import numpy as np
 
-Role = Literal["person", "item"]
+Role = Literal["person", "item", "trolley"]
 
 
 @dataclass(frozen=True)
@@ -83,6 +84,9 @@ class Detection:
     role: Role
     score: float
     crop: np.ndarray | None = None
+    # A detector trained on the products themselves says which product it is, as (product ID,
+    # probability) pairs, best first. Empty for a detector that only finds "an item".
+    named: tuple[tuple[UUID, float], ...] = ()
     # free for the caller (scripted tests; a ready-made look-alike vector for a person)
     hint: object | None = None
 

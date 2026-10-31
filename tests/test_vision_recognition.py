@@ -472,3 +472,19 @@ def test_a_blank_embedding_stays_blank_instead_of_dividing_by_zero():
 
     out = unit(np.zeros((2, 4), np.float32))
     assert np.isfinite(out).all() and not out.any()
+
+
+def test_a_padded_embedder_has_its_own_name_so_galleries_never_mix(tmp_path):
+    path = tmp_path / "emb.onnx"
+    digest = tiny_embedding_model(path)
+    plain = OnnxEmbedder(path, sha256=digest, size=32)
+    padded = OnnxEmbedder(path, sha256=digest, size=32, pad_square=True)
+    assert padded.name == plain.name + "-pad" and padded.dim == plain.dim
+    crop = np.full((80, 20, 3), 90, np.uint8)
+    crop[:, 5:15] = 250  # a tall packet in the middle of a grey background
+    assert not np.allclose(plain.embed([crop]), padded.embed([crop]), atol=1e-4)
+    from shelfledger.vision.gallery import Gallery
+
+    gallery = Gallery(plain.name, plain.dim)
+    with pytest.raises(ValueError):
+        Recognizer(padded, gallery)

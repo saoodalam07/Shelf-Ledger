@@ -59,3 +59,29 @@ def constant_onnx(path, output, input_shape=(1, 3, 640, 640)):
     onnx.checker.check_model(model)
     path.write_bytes(model.SerializeToString())
     return path
+
+
+def detr_onnx(path, dets, labels, input_shape=(1, 3, 576, 576), names=("dets", "labels")):
+    """A tiny ONNX 'RF-DETR' that ignores the picture and always answers boxes and scores."""
+    import onnx
+    from onnx import TensorProto, helper, numpy_helper
+
+    arrays = [np.asarray(dets, dtype=np.float32), np.asarray(labels, dtype=np.float32)]
+    nodes = [
+        helper.make_node("Constant", [], [name], value=numpy_helper.from_array(a, name=f"c_{name}"))
+        for name, a in zip(names, arrays, strict=True)
+    ]
+    graph = helper.make_graph(
+        nodes,
+        "constant-detr",
+        [helper.make_tensor_value_info("input", TensorProto.FLOAT, list(input_shape))],
+        [
+            helper.make_tensor_value_info(name, TensorProto.FLOAT, list(a.shape))
+            for name, a in zip(names, arrays, strict=True)
+        ],
+    )
+    model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 13)])
+    model.ir_version = 8
+    onnx.checker.check_model(model)
+    path.write_bytes(model.SerializeToString())
+    return path

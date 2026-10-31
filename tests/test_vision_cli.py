@@ -4,6 +4,7 @@ import base64
 import hashlib
 import json
 import os
+import re
 import stat
 import threading
 import uuid
@@ -115,6 +116,22 @@ def test_enroll_builds_a_pinned_gallery(shop, capsys):
     assert report["sha256"] == SHA(tmp / "g2.npz")
     assert (tmp / "g2.npz.sha256").read_text().strip() == report["sha256"]
     assert report["products_with_fewer_than_3_photos"] == []
+
+
+def test_enroll_with_augment_adds_copies_and_is_repeatable(shop, capsys):
+    tmp, skus, root = shop
+    run(capsys, "enroll", "--photos", root, "--out", tmp / "plain.npz")
+    first = run(capsys, "enroll", "--photos", root, "--out", tmp / "a1.npz", "--augment", 4)
+    second = run(capsys, "enroll", "--photos", root, "--out", tmp / "a2.npz", "--augment", 4)
+    report = json.loads(first[1])
+    assert report["photos"] == 36 * 5 and report["augmented_copies_per_picture"] == 4
+    assert json.loads(second[1])["sha256"] == report["sha256"]  # same seed, same gallery
+    other = run(
+        capsys, "enroll", "--photos", root, "--out", tmp / "a3.npz", "--augment", 4, "--seed", 9
+    )
+    assert json.loads(other[1])["sha256"] != report["sha256"]
+    with pytest.raises(SystemExit):  # more than 32 copies is refused
+        run(capsys, "enroll", "--photos", root, "--out", tmp / "x.npz", "--augment", 99)
 
 
 def test_enroll_flags_products_with_too_few_photos_and_skips_other_folders(tmp_path, capsys):
@@ -292,6 +309,24 @@ def test_a_dry_run_prints_to_the_screen_without_a_file(tmp_path, cfg, capsys, mo
         "--detector-sha256", "x", "--dry-run", "--max-frames", 60,
     )  # fmt: skip
     assert code == 0 and '"type": "shelf_count"' not in text and "frames" in text
+
+
+def test_trace_dir_is_written_and_does_not_change_the_events(tmp_path, cfg, capsys, monkeypatch):
+    monkeypatch.setattr(cli, "_detector", lambda args: Scripted())
+    v = video(tmp_path / "v.avi")
+    outs = []
+    for name in ("a", "b"):
+        monkeypatch.setattr(cli, "_detector", lambda args: Scripted())
+        out = tmp_path / f"{name}.jsonl"
+        extra = ["--trace-dir", tmp_path / "trace"] if name == "b" else []
+        code, _, _ = run(
+            capsys, "run", "--config", cfg, "--source", v, "--detector", "x",
+            "--detector-sha256", "x", "--dry-run", "--out", out, *extra,
+        )  # fmt: skip
+        assert code == 0
+        text = re.sub(r'"(track_id|ts)": "[^"]+"', r'"\1": "-"', out.read_text())
+        outs.append(text)
+    assert outs[0] == outs[1] and (tmp_path / "trace" / "trace.jsonl").exists()
 
 
 def test_a_real_onnx_detector_is_wired_in(tmp_path, cfg, capsys):
@@ -483,3 +518,24 @@ def test_a_live_run_signs_and_sends_events_to_the_server(tmp_path, cfg, capsys, 
     assert headers["X-Device-Id"] == str(DEVICE) and len(headers["X-Signature"]) == 86
     count = next(p for _, p in api.seen if p["type"] == "shelf_count")
     assert [c["track_id"] for c in count["candidates"]] == api.issued  # the server's own id
+
+
+def test_the_detector_contain_option_reaches_the_detector(tmp_path):
+    args = cli.build_parser().parse_args(
+        [
+            "run",
+            "--config",
+            "c",
+            "--detector",
+            "d",
+            "--detector-sha256",
+            "s",
+            "--detector-contain",
+            "1.0",
+        ]
+    )
+    assert args.detector_contain == 1.0
+    default = cli.build_parser().parse_args(
+        ["run", "--config", "c", "--detector", "d", "--detector-sha256", "s"]
+    )
+    assert default.detector_contain == 0.8

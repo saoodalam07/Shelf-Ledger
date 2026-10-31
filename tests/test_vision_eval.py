@@ -19,6 +19,7 @@ from shelfledger.vision.evalkit import (
     fit_calibrator,
     make_tracks,
     photo_paths,
+    wrong_photos,
 )
 from shelfledger.vision.gallery import Gallery
 from shelfledger.vision.recognize import Recognizer
@@ -419,3 +420,14 @@ def test_the_baseline_end_to_end_on_made_up_packets_is_measured_not_assumed(tmp_
 
 def test_identity_calibrator_is_what_the_other_tests_assume():
     assert isinstance(IDENTITY, Calibrator) and IDENTITY(1.0) == pytest.approx(0.99)
+
+
+def test_the_wrongly_named_photos_are_found_one_by_one(tmp_path):
+    skus = [uuid.uuid4(), uuid.uuid4()]
+    root = make_shop(tmp_path, skus, n=4)
+    right, totals = wrong_photos(root, Recognizer(EMB, gallery_for(skus)))
+    assert right == [] and totals == {skus[0]: 4, skus[1]: 4}
+    swapped, _ = wrong_photos(root, Recognizer(EMB, gallery_for(skus[::-1])))
+    assert len(swapped) == 8
+    assert {w["guess"] for w in swapped if w["truth"] == skus[0]} == {skus[1]}
+    assert all(w["path"].is_file() for w in swapped)

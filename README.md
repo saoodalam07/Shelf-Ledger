@@ -36,14 +36,11 @@ src/shelfledger/carts/      cart service: the live bill of a trolley, from camer
 src/shelfledger/alerts/     shelf alert service: a product on the wrong rack, and who moves it back
 src/shelfledger/api/        HTTP API (FastAPI): thin layer over the services above
 src/shelfledger/api/static/ web app (plain ES modules, no build step), served at /app/
-services/   reserved for the runnable service entry points (cart, shelf, ledger) in later tasks
 src/shelfledger/simulator/  fake store, people and sensors, plus the referee
-simulator/  reserved for recorded scenario files
 src/shelfledger/vision/     camera side: detect, track, recognise, sign and send; measuring tools
 edge/       the camera computer: systemd unit and settings example
 src/shelfledger/ops/        catalog CSV tool, scheduled jobs, demo store, .env maker and checker
 src/shelfledger/testkit/    test kit: zone-drawing page, photo and truth-file helpers, detector training
-web/        dashboards
 infra/      db init script, Alembic migrations
 tests/
 ```
@@ -554,6 +551,12 @@ used for nothing but `track_handoff`.
    See `docs/camera-config.example.json`; check it with `shelfledger-vision check-config --config cfg.json`.
 3. Take photos of each product, in folders named after the product's SKU ID, then
    `shelfledger-vision enroll --photos photos/ --out gallery.npz` (it prints the SHA-256 to pin).
+   Two options for packets that look alike from a distance (both are untested in a real shop until
+   you measure them on videos the gallery has never seen): `--augment 8` also enrols eight altered
+   copies of every picture (smaller, tilted, lighter or darker), and `--pad-square` (give it to
+   `enroll`, `calibrate`, `eval-recognition` and `run` alike) keeps a packet's proportions instead of
+   stretching it into a square. A padded gallery has its own embedder name, so it can never be mixed
+   up with an unpadded one.
 4. Train/obtain a detector (ONNX) for **people and packets in your shop**. It is not shipped:
    how well packets are found depends on your shelves. Pin it by SHA-256.
 5. Take *other* photos of the same products (put unknown products in a folder called `_unknown`),
@@ -630,6 +633,15 @@ the camera extras first: `pip install -e ".[vision]"`. Guides (start with the fi
 | `organize-photos --from DIR --out DIR` | folders named after products to folders named after product IDs; names HEIC, damaged or unmatched files instead of dropping them (exit 1) |
 | `check-overlap A B` | finds photos that sit in two sets (that would flatter a result) |
 | `truth-template` / `truth-build` / `truth-check` | write down what really happened in the video as a CSV; every wrong row is listed with its number; output is what `shelfledger-vision eval-events` reads |
+| `make-embedder-notebook` | write the Colab notebook that exports a ResNet-50 (ImageNet) as `embedder.onnx`, a recognition model for `--onnx-model`; `--model dinov2` makes `embedder-dinov2.onnx` instead (DINOv2 small, 384 numbers; a stronger model for packets that look alike, the notebook checks its own export but it has not been run in a shop yet). The built-in one only sees colours; this one is untested on a real shop until you run it |
+| `crop-video` | cut the packet out of a few frames a second of a video that shows ONE product (`--product`), into a folder named after its ID; `--start-fraction/--end-fraction` take a part of the video so one part can enrol and a later part calibrate. A gallery built this way looks like what the camera sees (hands, blur, the basket) |
+| `crop-photos` | cut the packets out of whole photos with the detector (the biggest item it is fairly sure of), keeping the one-folder-per-product layout, so a gallery can be enrolled on the same kind of picture the camera side sees; lists photos where nothing was found |
+| `eval-detector` | measure a trained detector on the labelled pictures (precision and recall per class, per split, IoU 0.5) with the same code `shelfledger-vision run` loads the model with; `--preview` draws what it found (red) next to the hand-drawn boxes (green). Use the `test` split first: the model never saw it |
+| `extract-frames VIDEO --out DIR` | saves still pictures every `--every` seconds, skipping ones that barely differ from the last kept (`--min-change`), named by the millisecond; the pictures to label for training the detector on the shop's own camera (packets in the basket, stacked, hands in the way) |
+| `look VIDEO --at 20,21.5` | runs the detector on the pictures at those seconds with a low threshold (`--score-min`) and draws every box with its score (items red, people blue): is a packet that is plainly there seen at all, and how sure is the detector? |
+| `overlay-trace VIDEO` | lays the zones (green) and the tracked boxes (red, with id, zone and guess) of a `shelfledger-vision run --trace-dir` over the video's own pictures, six per contact sheet, to see why an item was added or removed |
+| `preview-labels` | draw the boxes on every picture and pack them into a few contact sheets to look at (auto-labels make mistakes) |
+| `add-person-class` | for an item-only export, add `person` to `data.yaml` (no label file changes); `check-dataset --people-later` then accepts having no person boxes yet |
 | `check-dataset` / `split-dataset` | check labelled pictures (YOLO format) or split a flat set without sharing a picture between train and validation |
 | `make-notebook` | the Colab notebook that trains the detector (copy in `docs/testkit/train-detector.ipynb`) |
 | `sha256 FILE` | the fingerprint to pin a model file |

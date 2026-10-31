@@ -6,6 +6,7 @@ in an error message; `redact_url` is used everywhere it could be shown.
 
 from __future__ import annotations
 
+import threading
 import time
 from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
@@ -109,6 +110,12 @@ class CaptureSource:
             raise SourceError(f"Could not open {spec.label()}.")
 
     def __iter__(self) -> Iterator[TimedFrame]:
+        if self._spec.kind == "file":
+            yield from self._iter_file()
+        else:
+            yield from self._iter_live()
+
+    def _iter_file(self) -> Iterator[TimedFrame]:
         last_emit = -1e9
         index = 0
         fps = self._cap.get(cv2.CAP_PROP_FPS) or 0.0
@@ -116,24 +123,69 @@ class CaptureSource:
             ok, frame = self._cap.read()
             if not ok:
                 return
-            if self._spec.kind == "file":
-                pos_ms = self._cap.get(cv2.CAP_PROP_POS_MSEC)
-                offset = pos_ms / 1000.0 if pos_ms > 0 else (index / fps if fps > 0 else 0.0)
-                moment = self._start + timedelta(seconds=offset)
-                stamp = offset
-            else:
-                moment = self._clock()
-                stamp = time.monotonic()
+            pos_ms = self._cap.get(cv2.CAP_PROP_POS_MSEC)
+            offset = pos_ms / 1000.0 if pos_ms > 0 else (index / fps if fps > 0 else 0.0)
+            moment = self._start + timedelta(seconds=offset)
             index += 1
-            if self._max_fps and stamp - last_emit < 1.0 / self._max_fps - 1e-9:
+            if self._max_fps and offset - last_emit < 1.0 / self._max_fps - 1e-9:
                 continue
-            last_emit = stamp
+            last_emit = offset
+            try:
+                yield TimedFrame(moment, check_image(frame))
+            except EmbedError:
+                continue  # a damaged or absurd frame is skipped, never fatal
+
+    def _iter_live(self) -> Iterator[TimedFrame]:
+        """A camera or stream keeps sending pictures while the program is busy. Reading them one
+        by one would fall further and further behind (the basket would be seen seconds late),
+        so a helper thread reads all the time and keeps only the newest picture; this loop
+        always takes the newest one that it has not seen yet."""
+        latest: dict = {"frame": None, "moment": None, "n": 0, "done": False}
+        cond = threading.Condition()
+        stop = threading.Event()
+        self._stop = stop
+
+        def reader() -> None:
+            while not stop.is_set():
+                ok, frame = self._cap.read()
+                with cond:
+                    if not ok:
+                        latest["done"] = True
+                        cond.notify_all()
+                        return
+                    latest["frame"], latest["moment"] = frame, self._clock()
+                    latest["n"] += 1
+                    cond.notify_all()
+
+        thread = threading.Thread(target=reader, name="shelfledger-reader", daemon=True)
+        self._thread = thread
+        thread.start()
+        seen = 0
+        last_emit = -1e9
+        while True:
+            with cond:
+                while latest["n"] == seen and not latest["done"]:
+                    cond.wait(0.5)
+                if latest["n"] == seen:
+                    return
+                frame, moment, seen = latest["frame"], latest["moment"], latest["n"]
+            now = time.monotonic()
+            if self._max_fps and now - last_emit < 1.0 / self._max_fps - 1e-9:
+                time.sleep(max(0.0, 1.0 / self._max_fps - (now - last_emit)))
+                continue
+            last_emit = time.monotonic()
             try:
                 yield TimedFrame(moment, check_image(frame))
             except EmbedError:
                 continue  # a damaged or absurd frame is skipped, never fatal
 
     def close(self) -> None:
+        stop = getattr(self, "_stop", None)
+        if stop is not None:
+            stop.set()
+            thread = getattr(self, "_thread", None)
+            if thread is not None and thread is not threading.current_thread():
+                thread.join(2.0)
         self._cap.release()
 
 
