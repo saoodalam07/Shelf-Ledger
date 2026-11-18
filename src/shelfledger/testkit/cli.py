@@ -7,8 +7,20 @@ zone-tool    make the page where you draw racks, trolley and lines on that pictu
 organize-photos   sort your photos into the folders the camera side reads
 check-overlap     find photos that are in two sets (that would flatter the result)
 truth-template / truth-build / truth-check   write down what really happened in a video
-check-dataset / split-dataset   check or prepare labelled pictures for training the detector
+crop-video      cut the packet out of a video of one product
+extract-frames  take still pictures out of a video, skipping ones that barely changed
+look            show what the detector finds in a few moments of a video, with scores
+overlay-trace   lay the zones and tracked boxes of a run over the video's pictures
+crop-photos      cut the packets out of whole photos with the detector
+eval-detector    measure a trained detector on labelled pictures
+preview-labels   draw the boxes on the pictures to look at
+add-person-class / check-dataset / split-dataset   prepare and check labelled pictures
+label-videos    label pictures from videos by themselves (p-<product>.mp4), for a product detector
+make-product-notebook   write the Colab notebook that trains the detector on the products
+make-yolo-notebook   write the Colab notebook that trains YOLO26 (packet, basket, person)
 make-notebook   write the Colab notebook that trains the detector
+make-rfdetr-notebook   write the Colab notebook that trains the RF-DETR detector
+make-embedder-notebook   write the Colab notebook that makes the recognition model
 sha256       the fingerprint of a model file
 """
 
@@ -153,11 +165,249 @@ def cmd_check_dataset(args) -> int:
     from shelfledger.testkit import training
 
     try:
-        report = training.check_dataset(args.folder)
+        report = training.check_dataset(args.folder, people_later=args.people_later)
     except training.TrainingDataError as err:
         raise KitError(str(err)) from None
     _print(report.as_dict())
     return 0 if report.ok else 1
+
+
+def cmd_add_person_class(args) -> int:
+    from shelfledger.testkit import training
+
+    try:
+        names = training.add_person_class(args.folder)
+    except training.TrainingDataError as err:
+        raise KitError(str(err)) from None
+    _print({"classes": names, "note": "data.yaml updated; no label file was changed"})
+    return 0
+
+
+def cmd_preview_labels(args) -> int:
+    from shelfledger.testkit import preview, training
+
+    try:
+        sheets = preview.make_sheets(args.folder, args.out)
+    except training.TrainingDataError as err:
+        raise KitError(str(err)) from None
+    _print({"sheets": sheets, "folder": args.out})
+    return 0
+
+
+def _open_detector(args):
+    """The detector the camera side would load, from the same options as `shelfledger-vision`."""
+    from shelfledger.vision.detect import OnnxDetector
+    from shelfledger.vision.embed import EmbedError
+
+    classes: dict[int, str] = {}
+    for part in args.classes.split(","):
+        number, _, role = part.partition("=")
+        if not number.strip().isdigit() or role.strip() not in (
+            "person",
+            "item",
+            "trolley",
+        ):
+            raise KitError("--classes looks like '0=item,1=person,2=trolley'.")
+        classes[int(number)] = role.strip()
+    width, _, height = args.detector_size.partition("x")
+    if not (width.isdigit() and height.isdigit()):
+        raise KitError("--detector-size looks like 640x640.")
+    try:
+        return OnnxDetector(
+            args.detector,
+            sha256=args.detector_sha256,
+            classes=classes,  # type: ignore[arg-type]
+            layout=args.detector_layout,
+            size=(int(width), int(height)),
+            score_min=args.score_min,
+            item_contain_max=args.contain,
+        )
+    except (EmbedError, OSError) as err:
+        raise KitError(str(err)) from None
+
+
+def cmd_label_videos(args) -> int:
+    import argparse
+
+    from shelfledger.testkit import autolabel
+    from shelfledger.testkit.products import load_products
+    from shelfledger.vision.cli import _detector
+    from shelfledger.vision.embed import EmbedError
+
+    products = load_products(args.products)
+    ns = argparse.Namespace(
+        detector=args.detector,
+        detector_sha256=args.detector_sha256,
+        classes=args.classes or (None if args.product_classes else "0=item,1=person,2=trolley"),
+        product_classes=args.product_classes,
+        products=args.products,
+        detector_layout=args.detector_layout,
+        detector_size=args.detector_size,
+        detector_score_min=args.score_min,
+        detector_contain=args.contain,
+    )
+    try:
+        detector = _detector(ns)
+    except (EmbedError, OSError) as err:
+        raise KitError(str(err)) from None
+    try:
+        report = autolabel.label_videos(
+            args.videos,
+            args.out,
+            products,
+            detector,
+            every=args.every,
+            min_change=args.min_change,
+            max_per_video=args.max_per_video,
+            min_score=args.min_item_score,
+            max_item_area=args.max_item_area,
+        )
+    except (EmbedError, OSError) as err:
+        raise KitError(str(err)) from None
+    _print(report)
+    return 0
+
+
+def cmd_make_product_notebook(args) -> int:
+    from shelfledger.testkit import product_notebook
+
+    path = product_notebook.write_notebook(args.out)
+    print(f"Wrote {path}. Open it in Google Colab (see the first cell).")
+    return 0
+
+
+def cmd_make_yolo_notebook(args) -> int:
+    from shelfledger.testkit import yolo_notebook
+
+    path = yolo_notebook.write_notebook(args.out)
+    print(f"Wrote {path}. Open it in Google Colab (see the first cell).")
+    return 0
+
+
+def _add_detector_options(p) -> None:
+    p.add_argument("--detector", required=True)
+    p.add_argument("--detector-sha256", required=True)
+    p.add_argument("--classes", default="0=item,1=person")
+    p.add_argument("--detector-layout", default="yolo", choices=["yolo", "xyxy", "detr"])
+    p.add_argument("--detector-size", default="640x640")
+    p.add_argument("--score-min", type=float, default=0.25)
+    p.add_argument("--contain", type=float, default=0.8, help="1.0 keeps boxes inside other boxes")
+
+
+def cmd_eval_detector(args) -> int:
+    from shelfledger.testkit import detector_eval, training
+    from shelfledger.vision.embed import EmbedError
+
+    detector = _open_detector(args)
+    try:
+        result = detector_eval.evaluate(
+            args.folder,
+            detector,
+            splits=[s.strip() for s in args.splits.split(",") if s.strip()],
+            preview_dir=args.preview,
+        )
+    except (training.TrainingDataError, EmbedError, OSError) as err:
+        raise KitError(str(err)) from None
+    result["score_min"] = args.score_min
+    _print(result)
+    return 0
+
+
+def cmd_crop_video(args) -> int:
+    from shelfledger.testkit import crops
+    from shelfledger.testkit.products import find_product, load_products
+    from shelfledger.vision.embed import EmbedError
+
+    products = load_products(args.products)
+    _name, sku = find_product(products, args.product)
+    detector = _open_detector(args)
+    try:
+        result = crops.crop_video(
+            args.video,
+            args.out,
+            sku,
+            detector,
+            every_seconds=args.every,
+            min_score=args.min_score,
+            margin=args.margin,
+            start_fraction=args.start_fraction,
+            end_fraction=args.end_fraction,
+            max_crops=args.max_crops,
+        )
+    except (EmbedError, OSError) as err:
+        raise KitError(str(err)) from None
+    _print(result)
+    return 0
+
+
+def cmd_overlay_trace(args) -> int:
+    from shelfledger.testkit import overlay
+    from shelfledger.testkit.products import load_products
+
+    names = {}
+    if args.products:
+        names = {str(sku): name for name, sku in load_products(args.products).items()}
+    try:
+        paths = overlay.make_overlay(
+            args.video,
+            args.config,
+            args.trace,
+            args.out,
+            names=names,
+            every=args.every,
+            start=args.start,
+            end=args.end,
+        )
+    except OSError as err:
+        raise KitError(str(err)) from None
+    _print({"sheets": len(paths), "folder": args.out, "first": paths[0].name})
+    return 0
+
+
+def cmd_look(args) -> int:
+    from shelfledger.testkit import look
+    from shelfledger.vision.embed import EmbedError
+
+    detector = _open_detector(args)
+    try:
+        paths = look.look_at_video(args.video, detector, look.parse_times(args.at), args.out)
+    except (EmbedError, OSError) as err:
+        raise KitError(str(err)) from None
+    _print({"sheets": len(paths), "folder": args.out, "first": paths[0].name})
+    return 0
+
+
+def cmd_extract_frames(args) -> int:
+    from shelfledger.testkit import frames
+
+    _print(
+        frames.extract_frames(
+            args.video,
+            args.out,
+            every_seconds=args.every,
+            min_change=args.min_change,
+            start=args.start,
+            end=args.end,
+            prefix=args.prefix,
+            max_pictures=args.max,
+        )
+    )
+    return 0
+
+
+def cmd_crop_photos(args) -> int:
+    from shelfledger.testkit import crops
+    from shelfledger.vision.embed import EmbedError
+
+    detector = _open_detector(args)
+    try:
+        result = crops.crop_photos(
+            args.folder, args.out, detector, min_score=args.min_score, margin=args.margin
+        )
+    except (EmbedError, OSError) as err:
+        raise KitError(str(err)) from None
+    _print(result)
+    return 0
 
 
 def cmd_split_dataset(args) -> int:
@@ -175,6 +425,21 @@ def cmd_make_notebook(args) -> int:
     from shelfledger.testkit.notebook import write_notebook
 
     print(f"Made {write_notebook(args.out)}. Upload it to Google Colab (File > Upload notebook).")
+    return 0
+
+
+def cmd_make_rfdetr_notebook(args) -> int:
+    from shelfledger.testkit.rfdetr_notebook import write_notebook
+
+    print(f"Made {write_notebook(args.out)}. Upload it to Google Colab (File > Upload notebook).")
+    return 0
+
+
+def cmd_make_embedder_notebook(args) -> int:
+    from shelfledger.testkit.embedder_notebook import write_notebook
+
+    made = write_notebook(args.out, args.model)
+    print(f"Made {made}. Upload it to Google Colab (File > Upload notebook).")
     return 0
 
 
@@ -207,6 +472,64 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--at", type=float, default=1.0, help="seconds into the video")
     p.add_argument("--out", default="frame.jpg")
     p.set_defaults(func=cmd_grab_frame)
+
+    p = sub.add_parser("extract-frames")
+    p.add_argument("video")
+    p.add_argument("--out", required=True)
+    p.add_argument("--every", type=float, default=0.5, help="seconds between pictures")
+    p.add_argument(
+        "--min-change", type=float, default=3.0, help="skip a picture that barely differs"
+    )
+    p.add_argument("--start", type=float, default=0.0)
+    p.add_argument("--end", type=float)
+    p.add_argument("--prefix", help="start of each file name (default: the video's name)")
+    p.add_argument("--max", type=int, default=300)
+    p.set_defaults(func=cmd_extract_frames)
+
+    p = sub.add_parser("look")
+    p.add_argument("video")
+    p.add_argument("--at", required=True, help="seconds, like 20,21.5,22")
+    p.add_argument("--out", required=True)
+    _add_detector_options(p)
+    p.set_defaults(func=cmd_look)
+
+    p = sub.add_parser("label-videos")
+    p.add_argument("--videos", default=".", help="folder with p-<product>.mp4 and p-basket.mp4")
+    p.add_argument("--products", default="products.json")
+    p.add_argument("--out", required=True, help="the dataset folder to write")
+    p.add_argument("--every", type=float, default=0.4, help="seconds between pictures")
+    p.add_argument("--min-change", type=float, default=3.0)
+    p.add_argument("--max-per-video", type=int, default=400)
+    p.add_argument("--min-item-score", type=float, default=0.5, help="weaker packets are skipped")
+    p.add_argument("--max-item-area", type=float, default=0.25, help="bigger boxes are not packets")
+    p.add_argument("--product-classes", help="second round: a detector that knows the products")
+    p.add_argument("--detector", required=True)
+    p.add_argument("--detector-sha256", required=True)
+    p.add_argument("--classes", help="default 0=item,1=person,2=trolley")
+    p.add_argument("--detector-layout", default="yolo", choices=["yolo", "xyxy", "detr"])
+    p.add_argument("--detector-size", default="640x640")
+    p.add_argument("--score-min", type=float, default=0.25)
+    p.add_argument("--contain", type=float, default=0.8)
+    p.set_defaults(func=cmd_label_videos)
+
+    p = sub.add_parser("make-product-notebook")
+    p.add_argument("--out", default="train-products.ipynb")
+    p.set_defaults(func=cmd_make_product_notebook)
+
+    p = sub.add_parser("make-yolo-notebook")
+    p.add_argument("--out", default="train-yolo26.ipynb")
+    p.set_defaults(func=cmd_make_yolo_notebook)
+
+    p = sub.add_parser("overlay-trace")
+    p.add_argument("video")
+    p.add_argument("--config", required=True)
+    p.add_argument("--trace", required=True, help="trace.jsonl from run --trace-dir")
+    p.add_argument("--products")
+    p.add_argument("--out", required=True)
+    p.add_argument("--every", type=float, default=1.0, help="seconds between pictures")
+    p.add_argument("--start", type=float, default=0.0)
+    p.add_argument("--end", type=float)
+    p.set_defaults(func=cmd_overlay_trace)
 
     p = sub.add_parser("zone-tool")
     p.add_argument("--frame", required=True)
@@ -247,7 +570,46 @@ def build_parser() -> argparse.ArgumentParser:
 
     p = sub.add_parser("check-dataset")
     p.add_argument("folder")
+    p.add_argument("--people-later", action="store_true")
     p.set_defaults(func=cmd_check_dataset)
+
+    p = sub.add_parser("add-person-class")
+    p.add_argument("folder")
+    p.set_defaults(func=cmd_add_person_class)
+
+    p = sub.add_parser("preview-labels")
+    p.add_argument("folder")
+    p.add_argument("--out", default="label-preview")
+    p.set_defaults(func=cmd_preview_labels)
+
+    p = sub.add_parser("crop-video")
+    p.add_argument("video")
+    p.add_argument("--product", required=True)
+    p.add_argument("--products", default="products.json")
+    p.add_argument("--out", required=True)
+    _add_detector_options(p)
+    p.add_argument("--every", type=float, default=0.4, help="seconds between the frames used")
+    p.add_argument("--min-score", type=float, default=0.5)
+    p.add_argument("--margin", type=float, default=0.03)
+    p.add_argument("--start-fraction", type=float, default=0.0)
+    p.add_argument("--end-fraction", type=float, default=1.0)
+    p.add_argument("--max-crops", type=int, default=300)
+    p.set_defaults(func=cmd_crop_video)
+
+    p = sub.add_parser("eval-detector")
+    p.add_argument("folder")
+    _add_detector_options(p)
+    p.add_argument("--splits", default="valid,test")
+    p.add_argument("--preview", help="a folder to write found-1.jpg ... (red = found)")
+    p.set_defaults(func=cmd_eval_detector)
+
+    p = sub.add_parser("crop-photos")
+    p.add_argument("folder")
+    p.add_argument("--out", required=True)
+    _add_detector_options(p)
+    p.add_argument("--min-score", type=float, default=0.4)
+    p.add_argument("--margin", type=float, default=0.03)
+    p.set_defaults(func=cmd_crop_photos)
 
     p = sub.add_parser("split-dataset")
     p.add_argument("source")
@@ -258,6 +620,15 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("make-notebook")
     p.add_argument("--out", default="train-detector.ipynb")
     p.set_defaults(func=cmd_make_notebook)
+
+    p = sub.add_parser("make-rfdetr-notebook")
+    p.add_argument("--out", default="train-rfdetr.ipynb")
+    p.set_defaults(func=cmd_make_rfdetr_notebook)
+
+    p = sub.add_parser("make-embedder-notebook")
+    p.add_argument("--out", default="export-embedder.ipynb")
+    p.add_argument("--model", choices=["resnet50", "dinov2", "dinov2-base"], default="resnet50")
+    p.set_defaults(func=cmd_make_embedder_notebook)
 
     p = sub.add_parser("sha256")
     p.add_argument("file")

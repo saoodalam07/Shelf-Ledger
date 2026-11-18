@@ -55,6 +55,11 @@ class Gallery:
     def skus(self) -> list[UUID]:
         return sorted(set(self._sku), key=str)
 
+    def exemplars(self) -> tuple[np.ndarray, list[UUID]]:
+        """Every stored vector with the product it belongs to (for training a second look)."""
+        matrix = np.stack(self._emb) if self._emb else np.zeros((0, self.dim), np.float32)
+        return matrix, list(self._sku)
+
     def counts(self) -> dict[UUID, int]:
         out: dict[UUID, int] = {}
         for s in self._sku:

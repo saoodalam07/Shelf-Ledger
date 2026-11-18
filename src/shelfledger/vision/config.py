@@ -82,6 +82,31 @@ class Tuning(_Strict):
     # what the detector must be sure of before the pipeline looks at a box
     person_min_score: float = _f(0.05, 0.99, 0.50)
     item_min_score: float = _f(0.05, 0.99, 0.35)
+    # a detected trolley/basket box replaces the hand-drawn opening while it is being seen
+    trolley_min_score: float = _f(0.05, 0.99, 0.50)
+    trolley_hold_s: float = _f(0.0, 30.0, 3.0)  # keep the last box this long when it is hidden
+    trolley_smooth: float = _f(0.05, 1.0, 0.3)  # 1.0 = follow every frame exactly
+    trolley_margin: float = _f(0.0, 0.5, 0.05)  # grow the box a little: items sit on the rim
+    # a packet whose centre is outside the basket box still counts as in it when this share of
+    # the packet lies inside (a camera that sees the basket from the side). Below 0.5 it widens
+    # the rule; 0.5 or more changes nothing, since a centre outside means at most half is inside
+    trolley_overlap_min: float = _f(0.2, 1.0, 0.4)
+    # a box that is mostly inside another packet's box (long settled in the trolley) is a part of
+    # that stack, not a new item put in: it is never billed on its own, only shown for checking
+    # a packet whose box is still this much inside the basket when its removal settles never left
+    remove_inside_max: float = _f(0.2, 1.0, 0.5)
+    stacked_inside: float = _f(0.3, 1.0, 0.6)
+    stacked_min_age_s: float = _f(0.0, 30.0, 1.0)
+    # a removal is held back this long: if the same product is put in again meanwhile, it was
+    # a flicker (a box lost and found again), so neither the removal nor the add is sent
+    remove_hold_s: float = _f(0.0, 10.0, 2.0)
+    # a new automatic add that overlaps this much with a packet already in the basket that has
+    # the same name is that same packet seen again, not a second one: it goes to the cashier
+    dup_overlap: float = _f(0.1, 1.0, 0.3)
+    # A basket is a rigid thing: a detection much bigger than the basket has been (its box that
+    # swallowed a hand or a packet beside it) is ignored, unless it stays that way for a while
+    trolley_grow_max: float = _f(1.0, 3.0, 1.2)
+    trolley_resync_s: float = _f(0.2, 30.0, 2.0)
     # tracking
     item_iou_min: float = _f(0.01, 0.9, 0.20)
     item_gate_diagonals: float = _f(0.05, 5.0, 0.6)
@@ -97,6 +122,9 @@ class Tuning(_Strict):
     candidate_window_s: float = _f(0.5, 30.0, 3.0)
     # how near the item must be to a person's box (fraction of the person's size) to count as held
     hold_grow: float = _f(0.0, 1.0, 0.15)
+    # a hand that was close to a packet a moment ago still counts as its holder (a fast hand is
+    # blurred or hidden for a few pictures exactly when the packet lands in the trolley)
+    holder_memory_s: float = _f(0.0, 10.0, 2.0)
     link_seconds: float = _f(0.1, 30.0, 1.0)
     # a person is "standing" at a trolley handle when they move slower than this (widths per second)
     person_rest_speed: float = _f(0.0, 2.0, 0.06)
@@ -108,12 +136,41 @@ class Tuning(_Strict):
     wrong_rack_min_confidence: float = _f(0.3, 0.99, 0.70)
     put_back_min_confidence: float = _f(0.1, 0.99, 0.80)
     remove_min_confidence: float = _f(0.1, 0.99, 0.70)
+    # when the pictures taken outside name the very product that was billed, this much is enough
+    remove_agree_min_confidence: float = _f(0.1, 0.99, 0.40)
     max_vote_frames: int = Field(default=40, ge=1, le=1000)
+    # a picture of a packet that is more blurred than this (0 = off) is not used to name it, so
+    # the name comes from the sharp moments; after `blur_patience` such pictures in a row a track
+    # that never gets a sharp one is named from what there is, so it is never left unnamed
+    min_sharpness: float = _f(0.0, 2000.0, 0.0)
+    blur_patience: int = Field(default=6, ge=0, le=60)
+    # a picture in which other packets cover more than this share (0..1, 0 = off) of the packet's
+    # box has the neighbour's colours in it, so it is not used to name the packet; like blur, it
+    # waits only `crowd_patience` pictures so a packet that is never alone is still named
+    max_crowding: float = _f(0.0, 1.0, 0.0)
+    crowd_patience: int = Field(default=10, ge=0, le=100)
+    # a named track is looked at again now and then: if the picture says another product for a few
+    # looks in a row, the track has jumped to a different packet and is named afresh
+    identity_probe_every: int = Field(default=5, ge=1, le=100)
+    identity_switch_looks: int = Field(default=3, ge=2, le=20)
+    identity_switch_min_similarity: float = _f(0.3, 1.0, 0.80)
+    # an item first seen inside the basket is named from this many pictures (or this long) first
+    add_settle_frames: int = Field(default=8, ge=1, le=60)
+    add_settle_s: float = _f(0.1, 10.0, 1.0)
     # an item put on a rack must be this still (picture widths per second) to count as put down
     rest_speed: float = _f(0.0, 2.0, 0.08)
     # after start-up the camera only looks: whatever is already in a basket is not "added"
     warmup_s: float = _f(0.0, 60.0, 2.0)
     trolley_memory_s: float = _f(0.5, 60.0, 5.0)
+    # a named packet held by a person vanishes outside, and a packet of the same product appears
+    # inside the basket within this many seconds: the same packet, its track was just lost on
+    # the way in (0 = off)
+    vanish_link_s: float = _f(0.0, 5.0, 1.5)
+    # a guess is shown to the cashier (and on the window) only when it is at least this sure;
+    # below it the packet is simply an unknown item
+    review_hint_min_confidence: float = _f(0.0, 1.0, 0.5)
+    vanish_min_confidence: float = _f(0.0, 1.0, 0.7)  # how sure the name must be to be billed
+    vanish_carried: float = _f(0.0, 2.0, 0.15)  # how far (picture widths) counts as carried
     # a person who vanishes and a new one who appears: only joined when it is clearly the same
     handoff_window_s: float = _f(0.5, 30.0, 6.0)
     handoff_distance: float = _f(0.02, 1.0, 0.30)

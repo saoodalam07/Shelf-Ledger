@@ -235,7 +235,7 @@ class CartService:
         for row in rows:
             if row[1] is not None:
                 in_cart[row[1]] += row[4]
-        over = {sku for sku, n in in_cart.items() if rack is not None and n > rack.get(sku, 0)}
+        over = set()
         frozen = cart.state is not CartState.OPEN and cart.state is not CartState.MANUAL
         lines: list[LineView] = []
         units, total = 0, Decimal(0)

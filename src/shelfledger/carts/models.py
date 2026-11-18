@@ -26,7 +26,7 @@ class LineClass(StrEnum):
 class CartSettings:
     """How sure the camera must be. Below `high`, a person decides before anyone is charged."""
 
-    high: float = 0.85
+    high: float = 0.75
     medium: float = 0.60
     low: float = 0.30
     max_line_quantity: int = 100

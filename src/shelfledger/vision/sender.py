@@ -172,7 +172,13 @@ class DeviceClient:
         self._timeout, self._clock = timeout, clock
 
     def post(self, payload: dict) -> Response:
-        body = json.dumps(payload, separators=(",", ":"), sort_keys=True).encode()
+        # json_numpy_guard: a number that came from the detector may be a numpy float32
+        body = json.dumps(
+            payload,
+            separators=(",", ":"),
+            sort_keys=True,
+            default=lambda o: o.item() if hasattr(o, "item") else str(o),
+        ).encode()
         from base64 import urlsafe_b64encode
 
         event = sign_event(self._key, self._device_id, body, now=self._clock())

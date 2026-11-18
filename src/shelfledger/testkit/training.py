@@ -1,10 +1,11 @@
 """Helpers for training the detector. Plain Python only (no numpy, no torch): the Colab notebook
 carries a copy of this very file, and the tests run it here.
 
-The detector is the model that finds people and items in a picture. It has exactly two classes,
-"person" and "item". It is trained on boxes you draw on your own pictures; these helpers check
-that the pictures and boxes are sound before hours of training are spent, and make the
-`shelfledger-vision run` options that match the trained model.
+The detector is the model that finds people and items in a picture. It has two classes,
+"person" and "item", and may have a third, "trolley" (the basket or trolley the items go into,
+so the camera side does not depend on a hand-drawn opening). It is trained on boxes you draw
+on your own pictures; these helpers check that the pictures and boxes are sound before hours
+of training are spent, and make the `shelfledger-vision run` options that match the trained model.
 """
 
 from __future__ import annotations
@@ -18,6 +19,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 CLASS_NAMES = ("person", "item")
+OPTIONAL_CLASS_NAMES = ("trolley",)
 PICTURE_SUFFIXES = {".jpg", ".jpeg", ".png", ".bmp"}
 MIN_BOXES_PER_CLASS = 50  # below this a trained model is mostly luck
 MAX_PICTURES = 50_000
@@ -59,9 +61,13 @@ def classes_arg(names: list[str]) -> str:
     """The `--classes` text for `shelfledger-vision run`, from the dataset's class order.
     Different labelling tools number the classes differently (some sort them alphabetically, so
     item is 0 and person is 1); the model follows the dataset, so the run options must too."""
-    if sorted(names) != sorted(CLASS_NAMES):
+    wanted = set(CLASS_NAMES)
+    if len(set(names)) != len(names) or not wanted <= set(names) <= wanted | set(
+        OPTIONAL_CLASS_NAMES
+    ):
         raise TrainingDataError(
-            f"The classes must be exactly {' and '.join(CLASS_NAMES)}; the dataset has "
+            f"The classes must be exactly {' and '.join(CLASS_NAMES)} (and optionally "
+            f"{' and '.join(OPTIONAL_CLASS_NAMES)}); the dataset has "
             f"{', '.join(names) or 'none'}. Rename, merge or remove the others in your "
             "labelling tool."
         )
@@ -159,9 +165,36 @@ def _check_label_file(path: Path, names: list[str], report: DatasetReport, shown
     return count
 
 
-def check_dataset(root: str | Path, names: list[str] | None = None) -> DatasetReport:
+def add_person_class(folder: str | Path) -> list[str]:
+    """For a dataset labelled with `item` only: add `person` to data.yaml as the next class
+    number. The item boxes keep their number, so no label file changes. The people boxes
+    come later (the notebook adds them). Returns the new class list."""
+    yaml_path = Path(folder) / "data.yaml"
+    if not yaml_path.is_file():
+        raise TrainingDataError("No data.yaml in the dataset folder.")
+    names = read_class_names(yaml_path.read_text(encoding="utf-8"))
+    if names != ["item"]:
+        raise TrainingDataError(
+            f"This only fits a dataset whose one class is 'item'; the dataset has "
+            f"{', '.join(names)}."
+        )
+    try:
+        import yaml
+    except ImportError:  # pragma: no cover
+        raise TrainingDataError("PyYAML is needed to read data.yaml: pip install pyyaml") from None
+    data = yaml.safe_load(yaml_path.read_text(encoding="utf-8"))
+    data["names"] = ["item", "person"]
+    data["nc"] = 2
+    yaml_path.write_text(yaml.safe_dump(data, sort_keys=False), encoding="utf-8")
+    return ["item", "person"]
+
+
+def check_dataset(
+    root: str | Path, names: list[str] | None = None, *, people_later: bool = False
+) -> DatasetReport:
     """Check a YOLO-format dataset folder: pictures, a box file for each, sane boxes, both
-    classes present in enough numbers, and no picture shared between training and checking."""
+    classes present in enough numbers, and no picture shared between training and checking.
+    `people_later` lets a dataset with no person boxes yet pass (they are added afterwards)."""
     base = Path(root)
     if not base.is_dir():
         raise TrainingDataError("The dataset folder was not found.")
@@ -211,12 +244,23 @@ def check_dataset(root: str | Path, names: list[str] | None = None) -> DatasetRe
     if report.empty_label_files > report.pictures * 0.3:
         report.warnings.append("More than 30% of the pictures have no boxes at all.")
     for name in CLASS_NAMES:
-        if report.boxes[name] == 0:
+        if name == "person" and people_later and report.boxes[name] == 0:
+            report.warnings.append(
+                "No 'person' boxes yet; add them (the notebook can) and check again."
+            )
+        elif report.boxes[name] == 0:
             report.problems.append(f"No '{name}' boxes at all")
         elif report.boxes[name] < MIN_BOXES_PER_CLASS:
             report.warnings.append(
                 f"Only {report.boxes[name]} '{name}' boxes; aim for {MIN_BOXES_PER_CLASS} or more"
             )
+    for name in OPTIONAL_CLASS_NAMES:
+        if name in names and 0 < report.boxes[name] < MIN_BOXES_PER_CLASS:
+            report.warnings.append(
+                f"Only {report.boxes[name]} '{name}' boxes; aim for {MIN_BOXES_PER_CLASS} or more"
+            )
+        elif name in names and report.boxes[name] == 0:
+            report.warnings.append(f"The '{name}' class has no boxes at all.")
     if "val" not in report.per_split:
         report.warnings.append(
             "No validation pictures: the model cannot be checked on pictures it did not learn from."
@@ -360,4 +404,62 @@ def run_options(onnx_path: str | Path, names: list[str], imgsz: int = 640) -> st
     return (
         f"--detector {Path(onnx_path).name} --detector-sha256 {sha256_file(onnx_path)} "
         f"--classes {classes_arg(names)} --detector-layout yolo --detector-size {imgsz}x{imgsz}"
+    )
+
+
+# ------------------------------------------------------------------ RF-DETR (detr layout)
+
+
+def column_map(
+    pairs: list[tuple[int, int]],
+    names: list[str],
+    *,
+    min_seen: int = 5,
+    agree: float = 0.9,
+    validate: bool = True,
+) -> dict[int, str]:
+    """Which score column of an exported RF-DETR model belongs to which class.
+
+    `pairs` is (class number in the labels, column that scored highest) for boxes the model drew
+    on top of boxes you labelled. An RF-DETR model has a spare first column, so the column of a
+    class is not always its class number; this finds out instead of assuming. It refuses when a
+    class was seen too few times, or the model is not clear about which column is meant.
+    `validate=False` skips the check that the names are person/item/trolley (a detector trained
+    on the products themselves has one class per product)."""
+    if validate:
+        classes_arg(names)
+    seen: dict[int, dict[int, int]] = {}
+    for cls, col in pairs:
+        seen.setdefault(cls, {})
+        seen[cls][col] = seen[cls].get(col, 0) + 1
+    out: dict[int, str] = {}
+    for cls, name in enumerate(names):
+        counts = seen.get(cls, {})
+        total = sum(counts.values())
+        if total < min_seen:
+            raise TrainingDataError(
+                f"Class '{name}' was matched only {total} times; need at least {min_seen} to "
+                "tell which column it is. Train longer or lower the score limit."
+            )
+        col, best = max(counts.items(), key=lambda kv: kv[1])
+        if best / total < agree:
+            raise TrainingDataError(
+                f"The model is unclear which column means '{name}' ({counts}). Do not use it."
+            )
+        if col in out:
+            raise TrainingDataError("Two classes landed on the same column. Do not use it.")
+        out[col] = name
+    return out
+
+
+def detr_classes_arg(columns: dict[int, str]) -> str:
+    return ",".join(f"{c}={columns[c]}" for c in sorted(columns))
+
+
+def detr_run_options(onnx_path: str | Path, columns: dict[int, str], size: int) -> str:
+    """The detector options for `shelfledger-vision run`, for an exported RF-DETR model."""
+    return (
+        f"--detector {Path(onnx_path).name} --detector-sha256 {sha256_file(onnx_path)} "
+        f"--classes {detr_classes_arg(columns)} --detector-layout detr "
+        f"--detector-size {size}x{size}"
     )
